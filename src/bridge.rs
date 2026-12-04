@@ -1,7 +1,7 @@
 //! Local WebSocket bridge between MCP sessions and the Chrome extension.
 //!
-//! The first agy-browser process to bind the port becomes the hub: the
-//! extension connects to it at `/ext`, and later processes (other agy
+//! The first cc-in-chrome process to bind the port becomes the hub: the
+//! extension connects to it at `/ext`, and later processes (other agent
 //! sessions) connect at `/peer` and have their calls relayed. If the hub
 //! exits, the next call from a peer takes the port over.
 
@@ -36,7 +36,7 @@ enum Role {
 
 pub struct Bridge {
     port: u16,
-    /// Identifies this agy session to the extension, which keeps a current tab per session.
+    /// Identifies this agent session to the extension, which keeps a current tab per session.
     session: String,
     is_hub: AtomicBool,
     /// The extension (hub mode) or the hub (peer mode), tagged with a connection id.
@@ -44,7 +44,7 @@ pub struct Bridge {
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     next_id: AtomicU64,
     conn_seq: AtomicU64,
-    /// Optional pin: only accept this extension id (AGY_BROWSER_EXTENSION_ID).
+    /// Optional pin: only accept this extension id (CC_IN_CHROME_EXTENSION_ID).
     extension_id: Option<String>,
 }
 
@@ -58,7 +58,7 @@ impl Bridge {
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             conn_seq: AtomicU64::new(0),
-            extension_id: std::env::var("AGY_BROWSER_EXTENSION_ID").ok().filter(|s| !s.is_empty()),
+            extension_id: std::env::var("CC_IN_CHROME_EXTENSION_ID").ok().filter(|s| !s.is_empty()),
         })
     }
 
@@ -132,8 +132,8 @@ impl Bridge {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "the agy browser extension is not connected. Open Chrome and make sure the \
-                     \"agy browser bridge\" extension is enabled (its icon shows ON when connected)."
+                    "the cc-in-chrome extension is not connected. Open Chrome and make sure the \
+                     \"cc-in-chrome bridge\" extension is enabled (its icon shows ON when connected)."
                 );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -147,7 +147,7 @@ impl Bridge {
         if let Ok(n) = stream.peek(&mut head).await {
             if head[..n].starts_with(b"GET /ping") {
                 let _ = stream
-                    .write_all(b"HTTP/1.1 204 No Content\r\nX-Agy-Browser: 1\r\nConnection: close\r\n\r\n")
+                    .write_all(b"HTTP/1.1 204 No Content\r\nX-Cc-In-Chrome: 1\r\nConnection: close\r\n\r\n")
                     .await;
                 return;
             }

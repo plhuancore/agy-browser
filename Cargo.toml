@@ -1,8 +1,8 @@
 [package]
-name = "agy-browser"
+name = "cc-in-chrome"
 version = "0.1.0"
 edition = "2021"
-description = "MCP server that lets agy drive your real Chrome through a companion extension"
+description = "MCP server that lets an AI agent drive your real Chrome through a companion extension"
 
 [dependencies]
 anyhow = "1"

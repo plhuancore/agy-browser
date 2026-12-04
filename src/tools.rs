@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 
 pub const INSTRUCTIONS: &str = "\
-Drives the user's real Chrome (their logins and cookies) through the agy browser extension.
+Drives the user's real Chrome (their logins and cookies) through the cc-in-chrome extension.
 Workflow: snapshot -> act by ref (click / fill / type) -> snapshot again only when you need to see the result.
 - Prefer `snapshot` over `screenshot`: it is text, cheap, and gives refs like e12 for click/fill/type.
 - Refs stay valid until the element leaves the page; after navigation take a new snapshot.
@@ -34,14 +34,14 @@ pub fn list() -> Vec<Value> {
         }),
         json!({
             "name": "tab_new",
-            "description": "Open a new background tab in the \"agy-browser\" tab group (optionally at a URL), wait for it to load and make it the current tab. \
+            "description": "Open a new background tab in the \"cc-in-chrome\" tab group (optionally at a URL), wait for it to load and make it the current tab. \
                             It does not take the user's focus.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string" },
                     "activate": { "type": "boolean", "description": "Bring the tab to the front. Only when the user wants to watch." },
-                    "newWindow": { "type": "boolean", "description": "Open it in agy-browser's own window (created unfocused, shared by all sessions) instead of the user's window." },
+                    "newWindow": { "type": "boolean", "description": "Open it in cc-in-chrome's own window (created unfocused, shared by all sessions) instead of the user's window." },
                 },
             },
         }),
@@ -52,7 +52,7 @@ pub fn list() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "tabId": { "type": "integer" },
-                    "group": { "type": "boolean", "description": "Also move the tab into the \"agy-browser\" tab group." },
+                    "group": { "type": "boolean", "description": "Also move the tab into the \"cc-in-chrome\" tab group." },
                     "activate": { "type": "boolean", "description": "Also bring the tab to the front. Only when the user asks." },
                 },
                 "required": ["tabId"],
@@ -61,11 +61,11 @@ pub fn list() -> Vec<Value> {
         tool("tab_close", "Close a tab (defaults to the current tab).", json!({}), &[]),
         tool(
             "navigate",
-            "Go to a URL in the current tab and wait for the page to load (opens a new tab in the agy-browser group if this session has none yet). \
+            "Go to a URL in the current tab and wait for the page to load (opens a new tab in the cc-in-chrome group if this session has none yet). \
              Also accepts \"back\", \"forward\" or \"reload\".",
             json!({
                 "url": { "type": "string" },
-                "newWindow": { "type": "boolean", "description": "When this opens a new tab: put it in agy-browser's own window." },
+                "newWindow": { "type": "boolean", "description": "When this opens a new tab: put it in cc-in-chrome's own window." },
             }),
             &["url"],
         ),
@@ -173,7 +173,7 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "network_requests",
-            "Requests the tab has made since agy-browser attached to it (tabs opened by tab_new/navigate are captured \
+            "Requests the tab has made since cc-in-chrome attached to it (tabs opened by tab_new/navigate are captured \
              from the first request). Shows fetch/XHR/document by default. Each line has an id for network_request.",
             json!({
                 "pattern": { "type": "string", "description": "Regex matched against the URL." },
@@ -196,6 +196,28 @@ pub fn list() -> Vec<Value> {
                 "showSecrets": { "type": "boolean", "description": "Show cookie and auth header values." },
             }),
             &["id"],
+        ),
+        tool(
+            "emulate",
+            "Device emulation, like Chrome's device toolbar: sets the tab's viewport size, pixel ratio, mobile mode, \
+             touch and user agent without resizing the window. Pick a `device` preset or give width/height; \
+             `device: \"off\"` restores the normal view. With no arguments, reports the current emulation. \
+             Stays on for the tab across navigations.",
+            json!({
+                "device": {
+                    "type": "string",
+                    "enum": ["iphone-se", "iphone-15", "iphone-15-pro-max", "pixel-8", "galaxy-s24", "ipad-mini", "ipad-pro-11", "laptop", "desktop", "off"],
+                },
+                "width": { "type": "integer", "description": "Viewport width in CSS px (overrides the preset)." },
+                "height": { "type": "integer", "description": "Viewport height in CSS px." },
+                "deviceScaleFactor": { "type": "number", "description": "Device pixel ratio, e.g. 2 or 3." },
+                "mobile": { "type": "boolean", "description": "Mobile viewport behavior (meta viewport, overlay scrollbars)." },
+                "touch": { "type": "boolean", "description": "Touch input; defaults to the value of mobile." },
+                "userAgent": { "type": "string", "description": "Custom user agent; presets set an iOS/Android one." },
+                "landscape": { "type": "boolean", "description": "Rotate to landscape (true) or portrait (false)." },
+                "colorScheme": { "type": "string", "enum": ["light", "dark"], "description": "Emulate prefers-color-scheme." },
+            }),
+            &[],
         ),
         tool(
             "wait_for",

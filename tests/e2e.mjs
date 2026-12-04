@@ -3,8 +3,8 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-const BIN = process.env.AGY_BROWSER_BIN;
-const PORT = process.env.AGY_BROWSER_PORT;
+const BIN = process.env.CC_IN_CHROME_BIN;
+const PORT = process.env.CC_IN_CHROME_PORT;
 const BASE = process.env.SITE_URL;
 
 let failures = 0;
@@ -14,7 +14,7 @@ function check(name, ok, detail = '') {
 }
 
 function session(name) {
-  const p = spawn(BIN, [], { env: { ...process.env, AGY_BROWSER_PORT: PORT }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const p = spawn(BIN, [], { env: { ...process.env, CC_IN_CHROME_PORT: PORT }, stdio: ['pipe', 'pipe', 'inherit'] });
   const waiters = new Map();
   let id = 0;
   createInterface({ input: p.stdout }).on('line', (l) => {
@@ -50,7 +50,7 @@ const opened = await a.call('navigate', { url: `${BASE}/index.html` });
 check('navigate opens a tab when the session has none', /Opened tab \d+: Test Form/.test(opened.out), opened.out);
 const tabId = Number(opened.out.match(/tab (\d+)/)?.[1]);
 let tabs = await a.call('tabs_list');
-check('new tab is in the agy-browser group', new RegExp(`${tabId} .*\\[group: agy-browser\\]`).test(tabs.out), tabs.out);
+check('new tab is in the cc-in-chrome group', new RegExp(`${tabId} .*\\[group: cc-in-chrome\\]`).test(tabs.out), tabs.out);
 check("user's tab keeps focus", /about:blank\s+about:blank\s+\[active\]/.test(tabs.out), tabs.out);
 const focus = await a.call('evaluate', { code: 'document.hasFocus()' });
 check('background tab behaves as focused', focus.out === 'true', focus.out);
@@ -118,17 +118,52 @@ check('showSecrets reveals them', secrets.out.includes('Bearer secret-token-123'
 const winTab = await a.call('tab_new', { url: `${BASE}/page2.html`, newWindow: true });
 const winTabId = winTab.out.match(/tab (\d+)/)?.[1];
 tabs = await a.call('tabs_list');
-check('newWindow opens the tab in the agy-browser window', new RegExp(`${winTabId} .*\\[active\\].*\\[window: agy-browser\\]`).test(tabs.out), tabs.out);
+check('newWindow opens the tab in the cc-in-chrome window', new RegExp(`${winTabId} .*\\[active\\].*\\[window: cc-in-chrome\\]`).test(tabs.out), tabs.out);
 check("newWindow leaves the user's tab active", /about:blank\s+about:blank\s+\[active\]\n/.test(tabs.out + '\n'), tabs.out);
 const winTab2 = await a.call('tab_new', { url: `${BASE}/index.html`, newWindow: true });
 tabs = await a.call('tabs_list');
-const winCount = tabs.out.split('\n').filter((l) => l.includes('[window: agy-browser]')).length;
+const winCount = tabs.out.split('\n').filter((l) => l.includes('[window: cc-in-chrome]')).length;
 check('later newWindow tabs reuse the same window', winCount === 2, tabs.out);
 const winShot = await a.call('screenshot');
-check('screenshot works in the agy-browser window', winShot.content[0]?.type === 'image', winShot.out);
+check('screenshot works in the cc-in-chrome window', winShot.content[0]?.type === 'image', winShot.out);
 await a.call('tab_close', { tabId: Number(winTabId) });
 await a.call('tab_close');
 await a.call('tab_select', { tabId: Number(tabs.out.match(/(\d+)\s+Net Test/)?.[1]) });
+
+// --- device emulation
+await a.call('navigate', { url: `${BASE}/responsive.html` });
+const probe = 'JSON.stringify({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio, coarse: matchMedia("(pointer: coarse)").matches, ios: /iPhone/.test(navigator.userAgent) })';
+const desktop = JSON.parse((await a.call('evaluate', { code: probe })).out);
+const em = await a.call('emulate', { device: 'iphone-15' });
+check('emulate applies a device preset', /Emulating iphone-15 393x852 @3x, mobile, touch, device UA/.test(em.out), em.out);
+await a.call('navigate', { url: 'reload' });
+let probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('viewport, DPR, touch pointer and UA match the device', probed.w === 393 && probed.h === 852 && probed.dpr === 3 && probed.coarse && probed.ios, JSON.stringify(probed));
+const mobSnap = (await a.call('snapshot', { mode: 'all' })).out;
+check('mobile media query applies', mobSnap.includes('Mobile layout') && !mobSnap.includes('Desktop layout'), mobSnap);
+await a.call('click', { ref: refOf(mobSnap, 'button "Tap me"') });
+const taps = await a.call('get_text', { selector: '#taps' });
+check('clicks arrive as touch events', taps.out.includes('touched'), taps.out);
+const mobShot = await a.call('screenshot');
+check('screenshot uses the emulated viewport', mobShot.out.includes('Viewport 393x852'), mobShot.out);
+await a.call('emulate', { landscape: true });
+probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('landscape rotates the viewport', probed.w === 852 && probed.h === 393, JSON.stringify(probed));
+// page2.html has no meta viewport, so like a real phone it lays out at 980px wide.
+await a.call('navigate', { url: `${BASE}/page2.html` });
+probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('pages without meta viewport get the 980px mobile layout', probed.w === 980 && probed.dpr === 3, JSON.stringify(probed));
+await a.call('navigate', { url: `${BASE}/responsive.html` });
+probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('emulation persists across navigation', probed.w === 852 && probed.dpr === 3, JSON.stringify(probed));
+await a.call('emulate', { width: 500, height: 700 });
+probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('custom width/height', probed.w === 500 && probed.h === 700, JSON.stringify(probed));
+const off = await a.call('emulate', { device: 'off' });
+await a.call('navigate', { url: 'reload' });
+probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
+check('emulate off restores the window size', probed.w === desktop.w && probed.dpr === desktop.dpr && !probed.ios, `${off.out}\n${JSON.stringify(probed)} vs ${JSON.stringify(desktop)}`);
+await a.call('navigate', { url: `${BASE}/net.html` });
 
 // --- per-session tabs
 await b.call('navigate', { url: `${BASE}/page2.html` });

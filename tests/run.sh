@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs tests/e2e.mjs against headless Chrome for Testing (branded Chrome ignores
-# --load-extension). Uses its own ports, so it doesn't touch a running agy session.
+# --load-extension). Uses its own ports, so it doesn't touch a running agent session.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,5 +39,5 @@ CHROME_PID=$!
 trap 'kill $SITE_PID $CHROME_PID 2>/dev/null || true' EXIT
 sleep 3
 
-AGY_BROWSER_BIN="$ROOT/target/release/agy-browser" AGY_BROWSER_PORT="$HUB_PORT" \
+CC_IN_CHROME_BIN="$ROOT/target/release/cc-in-chrome" CC_IN_CHROME_PORT="$HUB_PORT" \
   SITE_URL="http://localhost:$SITE_PORT" node "$ROOT/tests/e2e.mjs"

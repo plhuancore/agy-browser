@@ -1,26 +1,26 @@
-// agy browser bridge: connects to the agy-browser MCP hub on localhost and
+// cc-in-chrome bridge: connects to the cc-in-chrome MCP hub on localhost and
 // executes tool calls in this Chrome using chrome.debugger (CDP) and
 // chrome.scripting. Tool names match src/tools.rs.
 
 const PORT = 8765;
 const CONSOLE_LIMIT = 300;
 const NETWORK_LIMIT = 500;
-const GROUP_TITLE = 'agy-browser';
-// Glowing border + simulated cursor on tabs agy is driving. Set to false for zero visual overhead.
+const GROUP_TITLE = 'cc-in-chrome';
+// Glowing border + simulated cursor on tabs the agent is driving. Set to false for zero visual overhead.
 const SHOW_OVERLAY = true;
 // Tools that don't act on a page, so they shouldn't light it up.
 const NO_OVERLAY = new Set(['tabs_list', 'tab_close']);
 
 let ws = null;
-// Each agy session (one MCP server process) drives its own current tab, so parallel
+// Each agent session (one MCP server process) drives its own current tab, so parallel
 // agents don't steal each other's tab. Tools receive their session as p._session.
 const currentTabs = {};
 // Chrome suspends idle service workers; keep current tabs across restarts.
 // Shared window for tabs opened with newWindow, created unfocused on first use.
-let agyWindowId = null;
-const restored = chrome.storage.session.get(['currentTabs', 'agyWindowId']).then((s) => {
+let ccWindowId = null;
+const restored = chrome.storage.session.get(['currentTabs', 'ccWindowId']).then((s) => {
   for (const [session, tabId] of Object.entries(s.currentTabs || {})) currentTabs[session] ??= tabId;
-  agyWindowId ??= s.agyWindowId ?? null;
+  ccWindowId ??= s.ccWindowId ?? null;
 });
 const currentTab = (p) => currentTabs[p._session] ?? null;
 function setCurrentTab(p, id) {
@@ -43,7 +43,7 @@ async function connect() {
   probing = true;
   try {
     const res = await fetch(`http://127.0.0.1:${PORT}/ping`, { cache: 'no-store' });
-    if (!res.headers.has('x-agy-browser')) throw new Error('port is used by another service');
+    if (!res.headers.has('x-cc-in-chrome')) throw new Error('port is used by another service');
   } catch {
     setTimeout(connect, 2000);
     return;
@@ -96,7 +96,7 @@ function setBadge(on) {
 setInterval(() => {
   if (ws?.readyState === WebSocket.OPEN) ws.send('{"type":"keepalive"}');
 }, 20000);
-chrome.alarms.create('agy-reconnect', { periodInMinutes: 0.5 });
+chrome.alarms.create('cc-reconnect', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(connect);
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(connect);
@@ -119,16 +119,16 @@ async function resolveTab(p) {
   }
   // Never fall back to the user's active tab: it may belong to them or another agent's group.
   throw new Error(
-    'This session has no tab yet. Use navigate or tab_new to open one in the agy-browser group, ' +
+    'This session has no tab yet. Use navigate or tab_new to open one in the cc-in-chrome group, ' +
       'or tabs_list + tab_select to work in an existing tab.',
   );
 }
 
-// Put a tab in this window's "agy-browser" group, creating the group if needed.
-// The agy-browser window, created without taking focus. Returns the window and, when it was
+// Put a tab in this window's "cc-in-chrome" group, creating the group if needed.
+// The cc-in-chrome window, created without taking focus. Returns the window and, when it was
 // just created, its initial blank tab (to use instead of opening a second one).
-async function agyWindow() {
-  const existing = agyWindowId != null && (await chrome.windows.get(agyWindowId).catch(() => null));
+async function ccWindow() {
+  const existing = ccWindowId != null && (await chrome.windows.get(ccWindowId).catch(() => null));
   if (existing) return { window: existing, blankTab: null };
   const last = await chrome.windows.getLastFocused().catch(() => null);
   const window = await chrome.windows.create({
@@ -138,15 +138,15 @@ async function agyWindow() {
     width: last?.width,
     height: last?.height,
   });
-  agyWindowId = window.id;
-  chrome.storage.session.set({ agyWindowId });
+  ccWindowId = window.id;
+  chrome.storage.session.set({ ccWindowId });
   return { window, blankTab: window.tabs[0] };
 }
 
 chrome.windows.onRemoved.addListener((windowId) => {
-  if (windowId !== agyWindowId) return;
-  agyWindowId = null;
-  chrome.storage.session.set({ agyWindowId });
+  if (windowId !== ccWindowId) return;
+  ccWindowId = null;
+  chrome.storage.session.set({ ccWindowId });
 });
 
 async function addToGroup(tab) {
@@ -175,9 +175,70 @@ async function attach(tabId) {
   attached.add(tabId);
   await cdp(tabId, 'Runtime.enable');
   await cdp(tabId, 'Network.enable', { maxPostDataSize: 65536 }).catch(() => {});
-  // agy works in background tabs so the user keeps their focus; make the page behave as if
+  // The agent works in background tabs so the user keeps their focus; make the page behave as if
   // focused anyway (document.hasFocus(), focus/blur handlers, :focus styles).
   await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  // Overrides are dropped when the debugger detaches; put the device emulation back.
+  const emulation = emulations[tabId];
+  if (emulation) await applyEmulation(tabId, emulation).catch(() => {});
+}
+
+// Device presets for `emulate`, matching Chrome's device toolbar. Rendering is still Chrome's
+// (Blink), so a Safari UA only changes what the site serves, not how WebKit would draw it.
+const IOS_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+const IPAD_UA =
+  'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
+const ANDROID_UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+const DEVICES = {
+  'iphone-se': { width: 375, height: 667, deviceScaleFactor: 2, mobile: true, userAgent: IOS_UA },
+  'iphone-15': { width: 393, height: 852, deviceScaleFactor: 3, mobile: true, userAgent: IOS_UA },
+  'iphone-15-pro-max': { width: 430, height: 932, deviceScaleFactor: 3, mobile: true, userAgent: IOS_UA },
+  'pixel-8': { width: 412, height: 915, deviceScaleFactor: 2.625, mobile: true, userAgent: ANDROID_UA },
+  'galaxy-s24': { width: 360, height: 780, deviceScaleFactor: 3, mobile: true, userAgent: ANDROID_UA },
+  'ipad-mini': { width: 768, height: 1024, deviceScaleFactor: 2, mobile: true, userAgent: IPAD_UA },
+  'ipad-pro-11': { width: 834, height: 1194, deviceScaleFactor: 2, mobile: true, userAgent: IPAD_UA },
+  'laptop': { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false },
+  'desktop': { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false },
+};
+const emulations = {}; // tabId -> emulation config, persisted so a restarted worker can reapply it
+chrome.storage.session.get('emulations').then((s) => Object.assign(emulations, s.emulations, { ...emulations }));
+function saveEmulations() {
+  chrome.storage.session.set({ emulations });
+}
+
+async function applyEmulation(tabId, e) {
+  const portrait = e.height >= e.width;
+  await cdp(tabId, 'Emulation.setDeviceMetricsOverride', {
+    width: e.width,
+    height: e.height,
+    deviceScaleFactor: e.deviceScaleFactor,
+    mobile: e.mobile,
+    screenWidth: e.width,
+    screenHeight: e.height,
+    screenOrientation: { type: portrait ? 'portraitPrimary' : 'landscapePrimary', angle: portrait ? 0 : 90 },
+  });
+  await cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: e.touch, maxTouchPoints: e.touch ? 5 : 1 });
+  // Clicks from the agent are mouse events; let touch-only UIs see them as taps.
+  await cdp(tabId, 'Emulation.setEmitTouchEventsForMouse', { enabled: e.touch, configuration: e.mobile ? 'mobile' : 'desktop' });
+  await cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: e.userAgent || '' });
+  await cdp(tabId, 'Emulation.setEmulatedMedia', {
+    features: [{ name: 'prefers-color-scheme', value: e.colorScheme || '' }],
+  });
+}
+
+async function clearEmulation(tabId) {
+  await cdp(tabId, 'Emulation.clearDeviceMetricsOverride');
+  await cdp(tabId, 'Emulation.setTouchEmulationEnabled', { enabled: false });
+  await cdp(tabId, 'Emulation.setEmitTouchEventsForMouse', { enabled: false });
+  await cdp(tabId, 'Emulation.setUserAgentOverride', { userAgent: '' });
+  await cdp(tabId, 'Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: '' }] });
+}
+
+function describeEmulation(e) {
+  return `${e.device ? `${e.device} ` : ''}${e.width}x${e.height} @${e.deviceScaleFactor}x` +
+    `${e.mobile ? ', mobile' : ''}${e.touch ? ', touch' : ''}${e.userAgent ? ', device UA' : ''}${e.colorScheme ? `, ${e.colorScheme}` : ''}`;
 }
 
 chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
@@ -185,6 +246,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   attached.delete(tabId);
   consoleLogs.delete(tabId);
   networkLogs.delete(tabId);
+  if (emulations[tabId]) {
+    delete emulations[tabId];
+    saveEmulations();
+  }
   const sessions = Object.keys(currentTabs).filter((s) => currentTabs[s] === tabId);
   for (const s of sessions) delete currentTabs[s];
   if (sessions.length) chrome.storage.session.set({ currentTabs });
@@ -421,7 +486,7 @@ const TOOLS = {
       (t) =>
         `${t.id === currentTab(p) ? '*' : ' '} ${t.id}  ${t.title || '(no title)'}  ${t.url || ''}` +
         `${t.active ? '  [active]' : ''}${groupNames.has(t.groupId) ? `  [group: ${groupNames.get(t.groupId)}]` : ''}` +
-        `${t.windowId === agyWindowId ? '  [window: agy-browser]' : ''}`,
+        `${t.windowId === ccWindowId ? '  [window: cc-in-chrome]' : ''}`,
     );
     return text(lines.join('\n') || 'No tabs');
   },
@@ -429,9 +494,9 @@ const TOOLS = {
   async tab_new(p) {
     let tab;
     if (p.newWindow) {
-      // In agy's own unfocused window the tab can be active (it paints, animates and screenshots
+      // In cc-in-chrome's own unfocused window the tab can be active (it paints, animates and screenshots
       // without flashing) while the user's window keeps focus.
-      const { window, blankTab } = await agyWindow();
+      const { window, blankTab } = await ccWindow();
       tab = blankTab ?? (await chrome.tabs.create({ windowId: window.id, url: 'about:blank', active: true }));
       if (p.activate) await chrome.windows.update(window.id, { focused: true });
     } else {
@@ -467,7 +532,7 @@ const TOOLS = {
   },
 
   async navigate(p) {
-    // With no tab of its own yet, open one in the agy-browser group instead of taking over the user's tab.
+    // With no tab of its own yet, open one in the cc-in-chrome group instead of taking over the user's tab.
     if (p.tabId == null && currentTab(p) == null &&!['back', 'forward', 'reload'].includes(p.url)) {
       return TOOLS.tab_new(p);
     }
@@ -683,6 +748,49 @@ const TOOLS = {
     return text(out.join('\n'));
   },
 
+  async emulate(p) {
+    const tab = await resolveTab(p);
+    await attach(tab.id);
+    if (p.device === 'off' || p.reset) {
+      await clearEmulation(tab.id);
+      delete emulations[tab.id];
+      saveEmulations();
+      return text('Emulation off: the tab uses the window size again. Reload if the site picked its layout from the user agent.');
+    }
+    const hasChange = ['device', 'width', 'height', 'deviceScaleFactor', 'mobile', 'touch', 'userAgent', 'landscape', 'colorScheme']
+      .some((k) => p[k] !== undefined);
+    if (!hasChange) {
+      const cur = emulations[tab.id];
+      return text(cur ? `Emulating ${describeEmulation(cur)}` : 'No emulation; the tab uses the window size.');
+    }
+    let base = emulations[tab.id] || {};
+    if (p.device) {
+      const preset = DEVICES[p.device];
+      if (!preset) throw new Error(`Unknown device "${p.device}". Presets: ${Object.keys(DEVICES).join(', ')}; or pass width/height.`);
+      base = { device: p.device, ...preset, touch: preset.mobile };
+    }
+    const e = {
+      ...base,
+      width: p.width ?? base.width,
+      height: p.height ?? base.height,
+      deviceScaleFactor: p.deviceScaleFactor ?? base.deviceScaleFactor ?? 1,
+      mobile: p.mobile ?? base.mobile ?? false,
+      userAgent: p.userAgent ?? base.userAgent,
+      colorScheme: p.colorScheme ?? base.colorScheme,
+    };
+    e.touch = p.touch ?? base.touch ?? e.mobile;
+    if (!e.width || !e.height) throw new Error('Pass a device preset, or both width and height.');
+    if (p.device === undefined && (p.width !== undefined || p.height !== undefined)) delete e.device;
+    if (p.landscape !== undefined && p.landscape !== e.width > e.height) [e.width, e.height] = [e.height, e.width];
+    await applyEmulation(tab.id, e);
+    emulations[tab.id] = e;
+    saveEmulations();
+    return text(
+      `Emulating ${describeEmulation(e)} on tab ${tab.id}. Media queries apply now` +
+        `${e.userAgent ? '; navigate { url: "reload" } if the site chooses its layout from the user agent' : ''}.`,
+    );
+  },
+
   async wait_for(p) {
     const tab = await resolveTab(p);
     if (!p.text) {
@@ -701,10 +809,10 @@ const TOOLS = {
 
 // ------------------------------------------------------- injected page code
 // These run inside the page (extension isolated world) and must be self-contained.
-// Refs live on window.__agy, which persists in the isolated world between calls.
+// Refs live on window.__cc, which persists in the isolated world between calls.
 
 function pageSnapshot(opts) {
-  const S = (window.__agy ||= { n: 0, ids: new WeakMap(), els: new Map() });
+  const S = (window.__cc ||= { n: 0, ids: new WeakMap(), els: new Map() });
   const refOf = (el) => {
     let id = S.ids.get(el);
     if (!id) {
@@ -854,13 +962,13 @@ function pageSnapshot(opts) {
 }
 
 function pageOverlay(cmd) {
-  const COLOR = '37, 99, 235'; // matches the blue "agy-browser" tab group
+  const COLOR = '37, 99, 235'; // matches the blue "cc-in-chrome" tab group
   const IDLE_MS = 8000;
-  let o = window.__agyOverlay;
+  let o = window.__ccOverlay;
   if (!o?.host.isConnected) {
     // Closed shadow root + aria-hidden keeps it out of snapshot and get_text; built without
     // <style> or innerHTML so page CSP and Trusted Types can't block it.
-    const host = document.createElement('agy-overlay');
+    const host = document.createElement('cc-in-chrome-overlay');
     host.setAttribute('aria-hidden', 'true');
     host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
     const root = host.attachShadow({ mode: 'closed' });
@@ -899,7 +1007,7 @@ function pageOverlay(cmd) {
     wrap.append(glow, cursor);
     root.append(wrap);
     document.documentElement.append(host);
-    o = window.__agyOverlay = { host, root, wrap, cursor, timer: 0 };
+    o = window.__ccOverlay = { host, root, wrap, cursor, timer: 0 };
   }
 
   if (cmd.type === 'conceal' || cmd.type === 'reveal') {
@@ -934,7 +1042,7 @@ function pageOverlay(cmd) {
 }
 
 function pageLocate(ref) {
-  const el = window.__agy?.els.get(ref)?.deref();
+  const el = window.__cc?.els.get(ref)?.deref();
   if (!el?.isConnected) return { error: `Ref ${ref} not found; take a new snapshot` };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
@@ -943,7 +1051,7 @@ function pageLocate(ref) {
 
 function pageFill(fields) {
   return fields.map(({ ref, value }) => {
-    const el = window.__agy?.els.get(ref)?.deref();
+    const el = window.__cc?.els.get(ref)?.deref();
     if (!el?.isConnected) return `${ref}: not found; take a new snapshot`;
     el.focus();
     if (el.tagName === 'SELECT') {

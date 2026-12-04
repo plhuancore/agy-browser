@@ -1,0 +1,8 @@
+<!doctype html><html><head><title>Responsive</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>.desk { display: block } .mob { display: none } @media (max-width: 600px) { .desk { display: none } .mob { display: block } }</style>
+</head><body>
+<p class="desk">Desktop layout</p><p class="mob">Mobile layout</p>
+<button id="tap">Tap me</button><p id="taps"></p>
+<script>document.getElementById('tap').addEventListener('touchstart', () => { document.getElementById('taps').textContent = 'touched'; });</script>
+</body></html>

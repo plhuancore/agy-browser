@@ -1,4 +1,4 @@
-//! agy-browser: MCP server (stdio) that forwards tool calls to a Chrome
+//! cc-in-chrome: MCP server (stdio) that forwards tool calls to a Chrome
 //! extension over a local WebSocket, the same shape as Claude in Chrome.
 
 mod bridge;
@@ -10,13 +10,13 @@ use tokio::sync::mpsc;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let port = std::env::var("AGY_BROWSER_PORT")
+    let port = std::env::var("CC_IN_CHROME_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8765);
     let bridge = bridge::Bridge::new(port);
     // Take the port now so the extension can connect before the first tool call.
-    // If another agy session already owns it, we relay through that one instead.
+    // If another agent session already owns it, we relay through that one instead.
     bridge.try_become_hub().await;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
                     json!({
                         "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                         "capabilities": { "tools": {} },
-                        "serverInfo": { "name": "agy-browser", "version": env!("CARGO_PKG_VERSION") },
+                        "serverInfo": { "name": "cc-in-chrome", "version": env!("CARGO_PKG_VERSION") },
                         "instructions": tools::INSTRUCTIONS,
                     }),
                 ),
@@ -61,7 +61,7 @@ async fn main() -> anyhow::Result<()> {
                 "tools/call" => {
                     let name = params["name"].as_str().unwrap_or_default();
                     let mut args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    // AGY_BROWSER_NEW_WINDOW=1 makes agy's own window the default for new tabs.
+                    // CC_IN_CHROME_NEW_WINDOW=1 makes cc-in-chrome's own window the default for new tabs.
                     if new_window_default() && matches!(name, "tab_new" | "navigate") && args.get("newWindow").is_none() {
                         args["newWindow"] = json!(true);
                     }
@@ -87,7 +87,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn new_window_default() -> bool {
-    matches!(std::env::var("AGY_BROWSER_NEW_WINDOW").as_deref(), Ok("1" | "true"))
+    matches!(std::env::var("CC_IN_CHROME_NEW_WINDOW").as_deref(), Ok("1" | "true"))
 }
 
 fn ok(id: Value, result: Value) -> Value {
