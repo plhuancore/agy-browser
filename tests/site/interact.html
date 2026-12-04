@@ -1,0 +1,62 @@
+<!doctype html><html><head><title>Interact</title>
+<style>
+  body { font: 14px sans-serif; margin: 20px; }
+  #menu { display: inline-block; position: relative; }
+  #menu .items { display: none; position: absolute; top: 100%; left: 0; background: #eee; }
+  #menu:hover .items { display: block; }
+  #track { position: relative; width: 300px; height: 20px; background: #ddd; margin: 20px 0; }
+  #thumb { position: absolute; left: 0; top: 0; width: 20px; height: 20px; background: #333; cursor: grab; }
+  .zone { display: inline-block; width: 120px; height: 60px; border: 2px dashed #999; margin: 10px; }
+  #red { width: 40px; height: 30px; background: rgb(255, 0, 0); }
+  #picker { display: none; }
+</style></head><body>
+<div id="menu"><button>Products</button><div class="items"><a href="#a">Alpha item</a><a href="#b">Beta item</a></div></div>
+<p id="hovered" onmouseenter="this.textContent='hover seen'">hover target</p>
+
+<button id="mod" onclick="this.textContent = 'shift=' + event.shiftKey + ' meta=' + event.metaKey">Modifier click</button>
+
+<div id="track"><div id="thumb" aria-label="Volume" role="slider"></div></div>
+<p id="slider-out">0</p>
+
+<div id="card" class="zone" draggable="true" role="button" aria-label="Card">Card</div>
+<div id="drop" class="zone" role="region" aria-label="Drop zone">Drop here</div>
+<p id="drop-out"></p>
+
+<label for="picker" style="cursor:pointer" role="button">Upload photo</label>
+<input id="picker" type="file" multiple onchange="document.getElementById('files').textContent = [...this.files].map(f => f.name + ':' + f.size).join(',')">
+<button id="chooser" onclick="const i = document.createElement('input'); i.type = 'file'; i.onchange = () => document.getElementById('files').textContent = 'chooser:' + i.files[0].name; i.click()">Pick via chooser</button>
+<p id="files"></p>
+
+<button onclick="alert('hi there'); document.getElementById('dlg').textContent = 'after alert'">Alert</button>
+<button onclick="document.getElementById('dlg').textContent = 'confirm=' + confirm('Delete it?')">Confirm</button>
+<button onclick="document.getElementById('dlg').textContent = 'prompt=' + prompt('Your name?', 'anon')">Prompt</button>
+<p id="dlg"></p>
+
+<div id="red"></div>
+
+<section role="dialog" aria-label="Settings">
+  <h2>Settings</h2>
+  <label>Nickname <input name="nick"></label>
+  <button onclick="document.getElementById('saved').textContent = 'saved ' + document.querySelector('[name=nick]').value">Save settings</button>
+</section>
+<p id="saved"></p>
+<button>Outside button</button>
+
+<script>
+  const thumb = document.getElementById('thumb'), track = document.getElementById('track');
+  thumb.addEventListener('pointerdown', (e) => {
+    thumb.setPointerCapture(e.pointerId);
+    const move = (ev) => {
+      const x = Math.max(0, Math.min(280, ev.clientX - track.getBoundingClientRect().left - 10));
+      thumb.style.left = x + 'px';
+      document.getElementById('slider-out').textContent = Math.round(x);
+    };
+    thumb.addEventListener('pointermove', move);
+    thumb.addEventListener('pointerup', () => thumb.removeEventListener('pointermove', move), { once: true });
+  });
+  const card = document.getElementById('card'), drop = document.getElementById('drop');
+  card.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'card-1'));
+  drop.addEventListener('dragover', (e) => e.preventDefault());
+  drop.addEventListener('drop', (e) => { e.preventDefault(); document.getElementById('drop-out').textContent = 'dropped ' + e.dataTransfer.getData('text/plain'); });
+</script>
+</body></html>

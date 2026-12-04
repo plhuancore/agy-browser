@@ -65,7 +65,11 @@ async fn main() -> anyhow::Result<()> {
                     if new_window_default() && matches!(name, "tab_new" | "navigate") && args.get("newWindow").is_none() {
                         args["newWindow"] = json!(true);
                     }
-                    let result = match bridge.call(name, args).await {
+                    let result = match prepare_uploads(name, &mut args) {
+                        Ok(()) => bridge.call(name, args).await,
+                        Err(e) => Err(e),
+                    };
+                    let result = match result {
                         Ok(v) => v,
                         Err(e) => json!({
                             "content": [{ "type": "text", "text": format!("Error: {e}") }],
@@ -82,6 +86,40 @@ async fn main() -> anyhow::Result<()> {
             };
             let _ = out.send(reply);
         });
+    }
+    Ok(())
+}
+
+/// The extension runs in Chrome and can't see this process's working directory, so make
+/// upload_file paths absolute here (also inside batch) and fail early on missing files.
+fn prepare_uploads(name: &str, args: &mut Value) -> anyhow::Result<()> {
+    if name == "batch" {
+        if let Some(actions) = args["actions"].as_array_mut() {
+            for a in actions {
+                if a["tool"] == "upload_file" {
+                    prepare_uploads("upload_file", &mut a["args"])?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    if name != "upload_file" {
+        return Ok(());
+    }
+    let Some(paths) = args["paths"].as_array_mut() else {
+        return Ok(());
+    };
+    for p in paths {
+        let Some(raw) = p.as_str() else { anyhow::bail!("paths must be strings") };
+        let expanded = match raw.strip_prefix("~/") {
+            Some(rest) => std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest),
+            None => std::path::PathBuf::from(raw),
+        };
+        let full = std::fs::canonicalize(&expanded).map_err(|e| anyhow::anyhow!("{raw}: {e}"))?;
+        if !full.is_file() {
+            anyhow::bail!("{raw} is not a file");
+        }
+        *p = json!(full.to_string_lossy());
     }
     Ok(())
 }

@@ -10,7 +10,12 @@ Workflow: snapshot -> act by ref (click / fill / type) -> snapshot again only wh
 - Refs stay valid until the element leaves the page; after navigation take a new snapshot.
 - Use `fill` with several fields at once for forms; it is much faster than typing.
 - Actions apply to the current tab (the last one you opened/selected); pass tabId to target another.
-- Use screenshot only for visual questions; its pixel coordinates can be passed to click x/y.";
+- Use screenshot only for visual questions; its pixel coordinates can be passed to click x/y.
+- Chain several steps in one `batch` call when you don't need to look between them.
+- alert/confirm/prompt dialogs are answered automatically (accept) and reported; pass dialog: \"dismiss\" on the action to cancel instead.";
+
+/// Tools whose input can open alert/confirm/prompt dialogs.
+const ACTIONS: &[&str] = &["click", "press_key", "type", "fill", "navigate", "evaluate", "drag"];
 
 fn tab_id() -> Value {
     json!({ "type": "integer", "description": "Tab to act on. Defaults to the current tab." })
@@ -18,6 +23,14 @@ fn tab_id() -> Value {
 
 fn tool(name: &str, description: &str, mut properties: Value, required: &[&str]) -> Value {
     properties["tabId"] = tab_id();
+    if ACTIONS.contains(&name) {
+        properties["dialog"] = json!({
+            "type": "string",
+            "enum": ["accept", "dismiss"],
+            "description": "How to answer a confirm/prompt dialog this action opens (default accept).",
+        });
+        properties["promptText"] = json!({ "type": "string", "description": "Text to enter if a prompt() dialog opens." });
+    }
     json!({
         "name": name,
         "description": description,
@@ -72,8 +85,10 @@ pub fn list() -> Vec<Value> {
         tool(
             "snapshot",
             "Text outline of the page with refs for interactive elements, e.g. `button \"Sign in\" [ref=e7]`. \
-             mode \"interactive\" (default) lists controls and headings; \"all\" also lists text, images and landmarks.",
+             mode \"interactive\" (default) lists controls and headings; \"all\" also lists text, images and landmarks. \
+             Pass `ref` to outline only that element's subtree (a dialog, form, menu or list).",
             json!({
+                "ref": { "type": "string", "description": "Only this element and its contents." },
                 "mode": { "type": "string", "enum": ["interactive", "all"] },
                 "viewportOnly": { "type": "boolean", "description": "Only elements currently on screen." },
                 "maxChars": { "type": "integer", "description": "Truncate output after this many characters (default 20000)." },
@@ -89,8 +104,47 @@ pub fn list() -> Vec<Value> {
                 "y": { "type": "number" },
                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
                 "double": { "type": "boolean" },
+                "modifiers": { "type": "string", "description": "Keys held during the click, e.g. \"Shift\", \"Meta\" (Cmd), \"Ctrl+Shift\"." },
             }),
             &[],
+        ),
+        tool(
+            "hover",
+            "Move the mouse over an element (ref) or viewport point (x/y) and leave it there, to open hover menus, \
+             tooltips and hover states. Take a snapshot or screenshot afterwards to see the result.",
+            json!({
+                "ref": { "type": "string" },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "ms": { "type": "integer", "description": "Wait after hovering (default 300)." },
+            }),
+            &[],
+        ),
+        tool(
+            "drag",
+            "Drag with the mouse from ref (or x/y) to toRef (or toX/toY): sliders, sortable lists, kanban cards, \
+             canvases, and HTML5 draggable elements.",
+            json!({
+                "ref": { "type": "string", "description": "Element to drag." },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "toRef": { "type": "string", "description": "Element to drop on." },
+                "toX": { "type": "number" },
+                "toY": { "type": "number" },
+                "steps": { "type": "integer", "description": "Intermediate mouse moves (default 15)." },
+            }),
+            &[],
+        ),
+        tool(
+            "upload_file",
+            "Choose local files for a file input without the native picker. Pass the ref of the file input, its label \
+             or the upload button next to a hidden input; or, after a click opened a file chooser, call it without ref. \
+             Paths are local; relative paths resolve against the agent's working directory.",
+            json!({
+                "paths": { "type": "array", "items": { "type": "string" } },
+                "ref": { "type": "string" },
+            }),
+            &["paths"],
         ),
         tool(
             "fill",
@@ -141,8 +195,19 @@ pub fn list() -> Vec<Value> {
         tool(
             "screenshot",
             "JPEG of the tab's viewport, sized in CSS pixels so its coordinates work with click x/y. \
-             A background tab is brought forward for ~0.2s to paint, then the user's tab is restored.",
-            json!({}),
+             A background tab is brought forward for ~0.2s to paint, then the user's tab is restored. \
+             Pass `ref` (an element) or `region` to zoom in: a sharp crop at full resolution, for small text, icons and details.",
+            json!({
+                "ref": { "type": "string", "description": "Zoom to this element." },
+                "padding": { "type": "integer", "description": "Margin around ref in CSS px (default 8)." },
+                "region": {
+                    "type": "array",
+                    "items": { "type": "number" },
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "description": "[x0, y0, x1, y1] in viewport CSS px, as in a full screenshot.",
+                },
+            }),
             &[],
         ),
         tool(
@@ -219,6 +284,31 @@ pub fn list() -> Vec<Value> {
             }),
             &[],
         ),
+        json!({
+            "name": "batch",
+            "description": "Run several tools in one call, in order, e.g. fill a form, click submit, wait for text, snapshot. \
+                            Saves round trips when you don't need to look between steps. Stops at the first error unless \
+                            continueOnError. Each action is { tool, args }; tabId here is the default for every action.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string" },
+                                "args": { "type": "object" },
+                            },
+                            "required": ["tool"],
+                        },
+                    },
+                    "continueOnError": { "type": "boolean" },
+                    "tabId": tab_id(),
+                },
+                "required": ["actions"],
+            },
+        }),
         tool(
             "wait_for",
             "Wait until `text` appears on the page, or for `ms` milliseconds.",

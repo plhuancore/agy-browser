@@ -32,6 +32,13 @@ Actions do not return a snapshot. Take one yourself when you need to see the new
 | Fill a form | one `fill { fields: [...] }` call | several `type` calls |
 | Rich editors, inputs that ignore `fill`, autocomplete | `type { ref, text, clear?, submit? }` | `fill` |
 | Keyboard shortcuts, menus | `press_key { keys: "Escape" }`, `"Tab Tab Enter"`, `"Meta+a"` | |
+| Hover menus, tooltips | `hover { ref }`, then `snapshot` | `evaluate` dispatching mouse events |
+| Cmd/Shift-click (new tab, multi-select) | `click { ref, modifiers: "Meta" }` | |
+| Sliders, sortable lists, kanban, drag and drop | `drag { ref, toRef }` or `drag { x, y, toX, toY }` | `evaluate` faking drag events |
+| File upload | `upload_file { ref, paths }` (ref of the input, its label or the upload button) | clicking the upload button and waiting |
+| Small text, icons, visual detail | `screenshot { ref }` or `screenshot { region: [x0, y0, x1, y1] }` | full screenshot |
+| One part of a long page (dialog, form, menu) | `snapshot { ref }` | full `snapshot` |
+| Several steps with no need to look in between | one `batch { actions: [{ tool, args }, ...] }` | one call per step |
 | Layout, colors, charts, canvas, "how does it look" | `screenshot` | `snapshot` |
 | Element without a ref (canvas, map) | `screenshot`, then `click { x, y }` | |
 | Data inside the page / app state | `evaluate { code }` | scraping by snapshot |
@@ -43,6 +50,10 @@ Actions do not return a snapshot. Take one yourself when you need to see the new
 - `evaluate` takes an expression; wrap statements in an IIFE: `(() => { ...; return x })()`. Promises are awaited.
 - `screenshot` coordinates are CSS pixels and match `click { x, y }` directly.
 - `scroll { ref }` without a direction scrolls that element into view.
+- `alert` / `confirm` / `prompt` dialogs are answered automatically (accept) and reported in the result of the action that opened them, so the tab never blocks. To cancel a confirm, repeat the action with `dialog: "dismiss"`; for a prompt pass `promptText`.
+- Clicking an upload button doesn't pop up the native picker: the result says a file chooser opened; answer it with `upload_file { paths }` (no ref). Paths are local; relative paths resolve against your working directory.
+- `screenshot { ref | region }` returns a zoomed crop; its pixel coordinates don't map to `click x/y` (use the full screenshot or refs for clicking).
+- `batch` stops at the first error and reports which actions didn't run; pass `continueOnError: true` to keep going.
 - cc-in-chrome works in **background tabs** and never takes the user's focus: `tab_new` opens in the background and `tab_select` only changes which tab you act on. Don't pass `activate: true` unless the user asks to watch. Pass `newWindow: true` to `tab_new` (or to the first `navigate`) to work in cc-in-chrome's own unfocused window instead of the user's window; there the tab stays active, so animations run and screenshots don't flash. If the user asks for a separate window, use it for every tab you open. `screenshot` of a background tab flashes it for ~0.2s, which is one more reason to prefer `snapshot`.
 - Every tool accepts `tabId` to target another tab for that one call (it doesn't change your current tab); otherwise it acts on the current tab (the last one this session opened or selected with `tab_new` / `tab_select`). Each agent session has its own current tab, so parallel agents don't interfere; still close tabs you opened with `tab_close` when done.
 

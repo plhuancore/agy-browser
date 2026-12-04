@@ -10,6 +10,7 @@ const GROUP_TITLE = 'cc-in-chrome';
 const SHOW_OVERLAY = true;
 // Tools that don't act on a page, so they shouldn't light it up.
 const NO_OVERLAY = new Set(['tabs_list', 'tab_close']);
+const DIALOG_POLICIES = new Set(['accept', 'dismiss']);
 
 let ws = null;
 // Each agent session (one MCP server process) drives its own current tab, so parallel
@@ -63,6 +64,23 @@ async function connect() {
   sock.onmessage = (ev) => onRequest(sock, ev.data);
 }
 
+// Runs one tool. `dialog` / `promptText` on any call set how JS dialogs opened during it are answered.
+async function runTool(name, params) {
+  const tool = TOOLS[name];
+  if (!tool) throw new Error(`Unknown tool: ${name}`);
+  if (params.dialog != null && !DIALOG_POLICIES.has(params.dialog)) throw new Error('dialog must be "accept" or "dismiss"');
+  const tabId = params.tabId ?? currentTab(params);
+  if (tabId == null || (params.dialog == null && params.promptText == null)) return tool(params);
+  const prev = dialogPolicy[tabId];
+  dialogPolicy[tabId] = { accept: params.dialog !== 'dismiss', promptText: params.promptText };
+  try {
+    return await tool(params);
+  } finally {
+    if (prev) dialogPolicy[tabId] = prev;
+    else delete dialogPolicy[tabId];
+  }
+}
+
 async function onRequest(sock, data) {
   let msg;
   try { msg = JSON.parse(data); } catch { return; }
@@ -74,14 +92,19 @@ async function onRequest(sock, data) {
   if (lightUp && before != null) overlay(before, { type: 'show' });
   let reply;
   try {
-    const tool = TOOLS[msg.method];
-    if (!tool) throw new Error(`Unknown tool: ${msg.method}`);
-    reply = { id: msg.id, result: await tool(params) };
+    reply = { id: msg.id, result: await runTool(msg.method, params) };
   } catch (e) {
     reply = { id: msg.id, error: e?.message || String(e) };
   }
   // Navigation replaces the page (and its overlay), so light the tab up again afterwards.
   const after = currentTab(params);
+  // Tell the agent about alert/confirm/prompt dialogs its action opened (they were answered).
+  const notes = [...new Set([before, after, params.tabId])].flatMap((t) => takeDialogNotes(t));
+  if (notes.length) {
+    const t = notes.join('\n');
+    if (reply.result) reply.result = { ...reply.result, content: [...(reply.result.content || []), { type: 'text', text: `\n${t}` }] };
+    else reply.error = `${reply.error}\n${t}`;
+  }
   if (lightUp && after != null) overlay(after, { type: 'show' });
   if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(reply));
 }
@@ -105,6 +128,16 @@ connect();
 // ------------------------------------------------------------------- helpers
 
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
+// Merge runs of adjacent text parts into one, keeping images in place.
+function joinText(parts) {
+  const out = [];
+  for (const c of parts) {
+    const last = out[out.length - 1];
+    if (c.type === 'text' && last?.type === 'text') last.text += `\n${c.text}`;
+    else out.push({ ...c });
+  }
+  return out;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function resolveTab(p) {
@@ -174,6 +207,10 @@ async function attach(tabId) {
   }
   attached.add(tabId);
   await cdp(tabId, 'Runtime.enable');
+  // Page events report JS dialogs (answered automatically so the tab never blocks) and file
+  // choosers (intercepted so no native picker pops up; upload_file fills them instead).
+  await cdp(tabId, 'Page.enable').catch(() => {});
+  await cdp(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
   await cdp(tabId, 'Network.enable', { maxPostDataSize: 65536 }).catch(() => {});
   // The agent works in background tabs so the user keeps their focus; make the page behave as if
   // focused anyway (document.hasFocus(), focus/blur handlers, :focus styles).
@@ -244,6 +281,8 @@ function describeEmulation(e) {
 chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
 chrome.tabs.onRemoved.addListener((tabId) => {
   attached.delete(tabId);
+  fileChoosers.delete(tabId);
+  dialogNotes.delete(tabId);
   consoleLogs.delete(tabId);
   networkLogs.delete(tabId);
   if (emulations[tabId]) {
@@ -258,8 +297,42 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 const fmtArg = (a) =>
   a.value !== undefined ? (typeof a.value === 'string' ? a.value : JSON.stringify(a.value)) : a.description ?? a.type;
 
+// tabId -> { accept, promptText } while a call that passed `dialog` runs; default is accept.
+const dialogPolicy = {};
+const dialogNotes = new Map(); // tabId -> ["Dialog confirm("…") accepted"]
+const fileChoosers = new Map(); // tabId -> { backendNodeId, mode } of the last intercepted chooser
+
+function takeDialogNotes(tabId) {
+  const notes = dialogNotes.get(tabId);
+  if (!notes) return [];
+  dialogNotes.delete(tabId);
+  return notes;
+}
+
+function onDialog(tabId, p) {
+  // alert / beforeunload can only be accepted meaningfully; confirm and prompt follow the policy.
+  const policy = dialogPolicy[tabId] || { accept: true };
+  const accept = p.type === 'alert' || p.type === 'beforeunload' ? true : policy.accept;
+  const promptText = p.type === 'prompt' ? policy.promptText ?? p.defaultPrompt ?? '' : undefined;
+  cdp(tabId, 'Page.handleJavaScriptDialog', { accept, promptText }).catch(() => {});
+  const msg = p.message.length > 200 ? `${p.message.slice(0, 200)}…` : p.message;
+  const answer = accept ? `accepted${p.type === 'prompt' ? ` with "${promptText}"` : ''}` : 'dismissed';
+  const list = dialogNotes.get(tabId) || [];
+  list.push(`Dialog ${p.type}("${msg}") was ${answer}.` +
+    (p.type === 'confirm' || p.type === 'prompt' ? ' Pass dialog: "dismiss" (or promptText) on the action to answer differently.' : ''));
+  dialogNotes.set(tabId, list);
+}
+
 chrome.debugger.onEvent.addListener(({ tabId }, method, p) => {
   if (method.startsWith('Network.')) return onNetworkEvent(tabId, method, p);
+  if (method === 'Page.javascriptDialogOpening') return onDialog(tabId, p);
+  if (method === 'Page.fileChooserOpened') {
+    fileChoosers.set(tabId, { backendNodeId: p.backendNodeId, mode: p.mode });
+    const list = dialogNotes.get(tabId) || [];
+    list.push(`A file chooser opened (${p.mode === 'selectMultiple' ? 'multiple files' : 'one file'}); call upload_file { paths } to choose files.`);
+    dialogNotes.set(tabId, list);
+    return;
+  }
   let entry;
   if (method === 'Runtime.consoleAPICalled') entry = { level: p.type, text: p.args.map(fmtArg).join(' ') };
   else if (method === 'Runtime.exceptionThrown')
@@ -381,12 +454,64 @@ async function moveCursor(tabId, x, y) {
   await sleep(180);
 }
 
-async function mouseClick(tabId, x, y, button = 'left', count = 1) {
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+async function mouseClick(tabId, x, y, button = 'left', count = 1, modifiers = 0) {
+  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
   for (let i = 1; i <= count; i++) {
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: i });
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: i });
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: i, modifiers });
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: i, modifiers });
   }
+}
+
+// "Shift", "Meta+Shift", "Ctrl+Alt" -> CDP modifier bitmask.
+function parseModifiers(s) {
+  if (!s) return 0;
+  let bits = 0;
+  for (const m of s.split(/[+\s]+/).filter(Boolean)) {
+    const key = Object.keys(MODIFIERS).find((k) => k.toLowerCase() === m.toLowerCase());
+    if (!key) throw new Error(`Unknown modifier "${m}"; use Shift, Ctrl, Alt, Meta (Cmd)`);
+    bits |= MODIFIERS[key];
+  }
+  return bits;
+}
+
+// Resolve a point from { ref } or { x, y } (keys may be prefixed, e.g. toRef / toX / toY).
+async function pointOf(tabId, ref, x, y, what) {
+  if (ref) return locate(tabId, ref);
+  if (x == null || y == null) throw new Error(`Provide ${what}`);
+  return { x, y };
+}
+
+// Drag with the mouse. Pointer/mouse-event UIs (sliders, sortable lists, canvases) follow the moves;
+// HTML5 draggable elements are intercepted and their drag data is dropped on the target.
+async function mouseDrag(tabId, from, to, steps) {
+  let intercepted = null;
+  const onEvent = (src, method, p) => {
+    if (src.tabId === tabId && method === 'Input.dragIntercepted') intercepted = p.data;
+  };
+  chrome.debugger.onEvent.addListener(onEvent);
+  await cdp(tabId, 'Input.setInterceptDrags', { enabled: true }).catch(() => {});
+  try {
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y });
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', clickCount: 1 });
+    for (let i = 1; i <= steps; i++) {
+      const x = from.x + ((to.x - from.x) * i) / steps;
+      const y = from.y + ((to.y - from.y) * i) / steps;
+      await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+      if (SHOW_OVERLAY && i % 3 === 0) overlay(tabId, { type: 'move', x, y });
+      await sleep(16);
+      if (intercepted) break;
+    }
+    if (intercepted) {
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await cdp(tabId, 'Input.dispatchDragEvent', { type, x: to.x, y: to.y, data: intercepted });
+      }
+    }
+    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', clickCount: 1 });
+  } finally {
+    chrome.debugger.onEvent.removeListener(onEvent);
+    await cdp(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
+  }
+  return !!intercepted;
 }
 
 const KEYS = {
@@ -439,8 +564,10 @@ async function blobToBase64(blob) {
   return btoa(s);
 }
 
-async function captureViewport(tab) {
-  const { cssLayoutViewport: vp } = await cdp(tab.id, 'Page.getLayoutMetrics');
+// region: { x, y, width, height } in viewport CSS px -> zoomed crop at the screen's full resolution.
+async function captureViewport(tab, region) {
+  const { cssLayoutViewport: vp, cssVisualViewport: vv } = await cdp(tab.id, 'Page.getLayoutMetrics');
+  if (region) return captureRegion(tab, region, vp, vv);
   // Keep the glow and cursor out of what the agent sees.
   await overlay(tab.id, { type: 'conceal' });
   let shot;
@@ -468,6 +595,45 @@ async function captureViewport(tab) {
     content: [
       { type: 'image', data, mimeType: 'image/jpeg' },
       { type: 'text', text: `Viewport ${w}x${h} CSS px of ${tab.url}` },
+    ],
+  };
+}
+
+async function captureRegion(tab, r, vp, vv) {
+  const x0 = Math.max(0, r.x);
+  const y0 = Math.max(0, r.y);
+  const x1 = Math.min(vp.clientWidth, r.x + r.width);
+  const y1 = Math.min(vp.clientHeight, r.y + r.height);
+  if (x1 - x0 < 1 || y1 - y0 < 1) throw new Error('The region is outside the viewport');
+  // Small regions are scaled up so detail stays readable (up to 4x, capped at ~1600px wide).
+  const { result } = await cdp(tab.id, 'Runtime.evaluate', { expression: 'devicePixelRatio', returnByValue: true });
+  const dpr = result.value || 1;
+  const scale = Math.max(1, Math.min(4, 1600 / ((x1 - x0) * dpr)));
+  await overlay(tab.id, { type: 'conceal' });
+  let shot;
+  try {
+    shot = await Promise.race([
+      cdp(tab.id, 'Page.captureScreenshot', {
+        format: 'png',
+        // Clip is in document coordinates.
+        clip: { x: vv.pageX + x0, y: vv.pageY + y0, width: x1 - x0, height: y1 - y0, scale },
+      }),
+      sleep(8000).then(() => {
+        throw new Error('Screenshot timed out: the tab is not painting (its window may be minimized).');
+      }),
+    ]);
+  } finally {
+    overlay(tab.id, { type: 'reveal' });
+  }
+  const zoom = Math.round(scale * dpr * 10) / 10;
+  return {
+    content: [
+      { type: 'image', data: shot.data, mimeType: 'image/png' },
+      {
+        type: 'text',
+        text: `Region (${Math.round(x0)}, ${Math.round(y0)})-(${Math.round(x1)}, ${Math.round(y1)}) of the viewport at ${zoom}x zoom. ` +
+          'Pixel coordinates in this image do not map to click x/y; add the region origin after dividing by the zoom.',
+      },
     ],
   };
 }
@@ -551,6 +717,7 @@ const TOOLS = {
   async snapshot(p) {
     const tab = await resolveTab(p);
     return text(await inPage(tab.id, pageSnapshot, {
+      ref: p.ref || null,
       mode: p.mode || 'interactive',
       viewportOnly: !!p.viewportOnly,
       maxChars: p.maxChars || 20000,
@@ -564,10 +731,89 @@ const TOOLS = {
     if (p.ref) ({ x, y } = await locate(tab.id, p.ref));
     if (x == null || y == null) throw new Error('Provide ref, or x and y');
     await moveCursor(tab.id, x, y);
-    await mouseClick(tab.id, x, y, p.button || 'left', p.double ? 2 : 1);
+    const modifiers = parseModifiers(p.modifiers);
+    await mouseClick(tab.id, x, y, p.button || 'left', p.double ? 2 : 1, modifiers);
     overlay(tab.id, { type: 'click', x, y });
     await settle(tab.id);
-    return text(`Clicked ${p.ref || `(${Math.round(x)}, ${Math.round(y)})`}`);
+    return text(`Clicked ${p.ref || `(${Math.round(x)}, ${Math.round(y)})`}${p.modifiers ? ` with ${p.modifiers}` : ''}`);
+  },
+
+  async hover(p) {
+    const tab = await resolveTab(p);
+    await attach(tab.id);
+    const { x, y } = await pointOf(tab.id, p.ref, p.x, p.y, 'ref, or x and y');
+    await moveCursor(tab.id, x, y);
+    await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await sleep(p.ms ?? 300); // let hover menus and tooltips open
+    return text(`Hovering ${p.ref || `(${Math.round(x)}, ${Math.round(y)})`}. Take a snapshot to see what opened.`);
+  },
+
+  async drag(p) {
+    const tab = await resolveTab(p);
+    await attach(tab.id);
+    const from = await pointOf(tab.id, p.ref, p.x, p.y, 'the start: ref, or x and y');
+    const to = await pointOf(tab.id, p.toRef, p.toX, p.toY, 'the end: toRef, or toX and toY');
+    // Locating the target may scroll it into view; locate the source again so both are on screen.
+    const start = p.ref && p.toRef ? await locate(tab.id, p.ref) : from;
+    await moveCursor(tab.id, start.x, start.y);
+    const html5 = await mouseDrag(tab.id, start, to, Math.max(5, Math.min(40, p.steps ?? 15)));
+    overlay(tab.id, { type: 'click', x: to.x, y: to.y });
+    await settle(tab.id);
+    const end = p.toRef || `(${Math.round(to.x)}, ${Math.round(to.y)})`;
+    return text(`Dragged ${p.ref || `(${Math.round(start.x)}, ${Math.round(start.y)})`} to ${end}${html5 ? ' (HTML5 drag and drop)' : ''}`);
+  },
+
+  async upload_file(p) {
+    const tab = await resolveTab(p);
+    await attach(tab.id);
+    if (!p.paths?.length) throw new Error('Provide paths: absolute paths of local files');
+    let target;
+    if (p.ref) {
+      // The ref may be the visible "Upload" button or label; find its file input.
+      const token = `u${Date.now()}`;
+      const found = await inPage(tab.id, pageMarkFileInput, p.ref, token);
+      const { root } = await cdp(tab.id, 'DOM.getDocument', { depth: 0 });
+      const { nodeId } = await cdp(tab.id, 'DOM.querySelector', { nodeId: root.nodeId, selector: `[data-cc-upload="${token}"]` });
+      inPage(tab.id, (t) => document.querySelector(`[data-cc-upload="${t}"]`)?.removeAttribute('data-cc-upload'), token).catch(() => {});
+      if (!nodeId) throw new Error(`Could not reach the file input for ${p.ref} (it may be in a shadow root); click it, then call upload_file without ref.`);
+      target = { nodeId, multiple: found.multiple };
+    } else {
+      const chooser = fileChoosers.get(tab.id);
+      if (!chooser) throw new Error('No file chooser is open. Pass the ref of the file input or upload button, or click the upload button first.');
+      target = { backendNodeId: chooser.backendNodeId, multiple: chooser.mode === 'selectMultiple' };
+      fileChoosers.delete(tab.id);
+    }
+    if (p.paths.length > 1 && !target.multiple) throw new Error('This input accepts one file; pass a single path.');
+    const { multiple, ...node } = target;
+    await cdp(tab.id, 'DOM.setFileInputFiles', { files: p.paths, ...node });
+    await settle(tab.id);
+    return text(`Set ${p.paths.length} file(s): ${p.paths.map((f) => f.split('/').pop()).join(', ')}`);
+  },
+
+  async batch(p) {
+    if (!Array.isArray(p.actions) || !p.actions.length) throw new Error('Provide actions: [{ tool, args }]');
+    const content = [];
+    for (const [i, a] of p.actions.entries()) {
+      if (a.tool === 'batch') throw new Error('batch cannot contain batch');
+      const params = { tabId: p.tabId, ...a.args, _session: p._session };
+      let res;
+      try {
+        res = await runTool(a.tool, params);
+      } catch (e) {
+        content.push({ type: 'text', text: `[${i + 1}] ${a.tool}: Error: ${e?.message || e}` });
+        if (!p.continueOnError) {
+          content.push({ type: 'text', text: `Stopped; ${p.actions.length - i - 1} action(s) not run.` });
+          return { content, isError: true };
+        }
+        continue;
+      }
+      for (const c of res.content || []) {
+        content.push(c.type === 'text' ? { type: 'text', text: `[${i + 1}] ${a.tool}: ${c.text}` } : c);
+      }
+      const notes = takeDialogNotes(params.tabId ?? currentTab(params));
+      if (notes.length) content.push({ type: 'text', text: notes.join('\n') });
+    }
+    return { content: content.length ? joinText(content) : [{ type: 'text', text: 'Done' }] };
   },
 
   async fill(p) {
@@ -631,6 +877,18 @@ const TOOLS = {
   async screenshot(p) {
     const tab = await resolveTab(p);
     await attach(tab.id);
+    let region = null;
+    if (p.ref) {
+      region = await inPage(tab.id, pageRect, p.ref);
+      const pad = p.padding ?? 8;
+      region = { x: region.x - pad, y: region.y - pad, width: region.width + 2 * pad, height: region.height + 2 * pad };
+    } else if (p.region) {
+      const [x0, y0, x1, y1] = p.region;
+      if ([x0, y0, x1, y1].some((v) => typeof v !== 'number') || x1 <= x0 || y1 <= y0) {
+        throw new Error('region must be [x0, y0, x1, y1] with x1 > x0 and y1 > y0');
+      }
+      region = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+    }
     // Background tabs don't paint, so capturing one would hang. Bring it forward just for the
     // capture and hand the window straight back to the tab the user was on.
     let restoreTabId = null;
@@ -641,7 +899,7 @@ const TOOLS = {
       await sleep(150);
     }
     try {
-      return await captureViewport(tab);
+      return await captureViewport(tab, region);
     } finally {
       if (restoreTabId != null) chrome.tabs.update(restoreTabId, { active: true }).catch(() => {});
     }
@@ -929,7 +1187,7 @@ function pageSnapshot(opts) {
   };
   const onScreen = (r) => r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
 
-  const visit = (el, depth, parentPointer) => {
+  let visit = (el, depth, parentPointer) => {
     if (truncated || SKIP.has(el.tagName) || el.getAttribute('aria-hidden') === 'true') return;
     const style = getComputedStyle(el);
     if (style.display === 'none') return;
@@ -954,11 +1212,34 @@ function pageSnapshot(opts) {
     }
   };
 
-  visit(document.body || document.documentElement, 0, false);
+  let start = document.body || document.documentElement;
+  if (opts.ref) {
+    start = S.els.get(opts.ref)?.deref();
+    if (!start?.isConnected) return { error: `Ref ${opts.ref} not found; take a new snapshot` };
+    // List the scoped element itself, then its contents.
+    const style = getComputedStyle(start);
+    const role = roleOf(start, style, false);
+    if (role) {
+      emit(0, describe(start, role));
+      if (LEAF.has(role)) visit = () => {};
+    }
+  }
+  if (opts.ref) {
+    const kids = start.shadowRoot ? [...start.shadowRoot.childNodes, ...start.childNodes] : start.childNodes;
+    for (const c of kids) {
+      if (c.nodeType === 1) visit(c, 1, getComputedStyle(start).cursor === 'pointer');
+      else if (all && c.nodeType === 3) {
+        const t = clean(c.textContent, 200);
+        if (t) emit(1, `text: ${t}`);
+      }
+    }
+  } else {
+    visit(start, 0, false);
+  }
   const header =
     `Page: ${document.title}\nURL: ${location.href}\n` +
     `Viewport: ${innerWidth}x${innerHeight}, scrolled ${Math.round(scrollY)}/${Math.max(0, document.documentElement.scrollHeight - innerHeight)}px\n`;
-  return `${header}\n${lines.join('\n') || '(no matching elements)'}${truncated ? '\n… truncated; use viewportOnly or a larger maxChars' : ''}`;
+  return `${header}${opts.ref ? `Scope: ${opts.ref}\n` : ''}\n${lines.join('\n') || '(no matching elements)'}${truncated ? '\n… truncated; use viewportOnly or a larger maxChars' : ''}`;
 }
 
 function pageOverlay(cmd) {
@@ -1039,6 +1320,35 @@ function pageOverlay(cmd) {
     o.root.append(ripple);
     setTimeout(() => ripple.remove(), 500);
   }
+}
+
+function pageRect(ref) {
+  const el = window.__cc?.els.get(ref)?.deref();
+  if (!el?.isConnected) return { error: `Ref ${ref} not found; take a new snapshot` };
+  el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
+// Find the file input behind a ref (the input itself, a label for it, or an upload button
+// next to a hidden input) and tag it so CDP can find the node.
+function pageMarkFileInput(ref, token) {
+  const el = window.__cc?.els.get(ref)?.deref();
+  if (!el?.isConnected) return { error: `Ref ${ref} not found; take a new snapshot` };
+  const isFile = (n) => n?.tagName === 'INPUT' && n.type === 'file';
+  let input = isFile(el) ? el : isFile(el.control) ? el.control : el.querySelector?.('input[type=file]');
+  for (let n = el.parentElement; !input && n && n !== document.documentElement; n = n.parentElement) {
+    const inputs = n.querySelectorAll('input[type=file]');
+    if (inputs.length === 1) input = inputs[0];
+    else if (inputs.length > 1) break;
+  }
+  if (!input) {
+    const inputs = document.querySelectorAll('input[type=file]');
+    if (inputs.length === 1) input = inputs[0];
+  }
+  if (!input) return { error: `No file input found for ${ref}. Click it and call upload_file without ref if it opens a file chooser.` };
+  input.setAttribute('data-cc-upload', token);
+  return { multiple: input.multiple };
 }
 
 function pageLocate(ref) {

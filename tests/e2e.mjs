@@ -165,6 +165,70 @@ probed = JSON.parse((await a.call('evaluate', { code: probe })).out);
 check('emulate off restores the window size', probed.w === desktop.w && probed.dpr === desktop.dpr && !probed.ios, `${off.out}\n${JSON.stringify(probed)} vs ${JSON.stringify(desktop)}`);
 await a.call('navigate', { url: `${BASE}/net.html` });
 
+// --- interaction tools (parity with Claude in Chrome)
+{
+await a.call('navigate', { url: `${BASE}/interact.html` });
+let snap = (await a.call('snapshot')).out;
+check('hover menu items are hidden at first', !snap.includes('Alpha item'), snap);
+await a.call('hover', { ref: refOf(snap, 'button "Products"') });
+snap = (await a.call('snapshot')).out;
+check('hover opens a CSS :hover menu', snap.includes('Alpha item'), snap);
+// The hover target is plain text without a ref, so hover it by coordinates.
+const hp = JSON.parse((await a.call('evaluate', { code: 'JSON.stringify((r => ({ x: r.right - 10, y: r.y + r.height / 2 }))(document.getElementById("hovered").getBoundingClientRect()))' })).out);
+await a.call('hover', hp);
+check('hover by x/y fires mouseenter', (await a.call('get_text', { selector: '#hovered' })).out.includes('hover seen'));
+
+await a.call('click', { ref: refOf(snap, 'button "Modifier click"'), modifiers: 'Shift' });
+check('click with modifiers', (await a.call('get_text', { selector: '#mod' })).out.includes('shift=true meta=false'));
+
+const tr = JSON.parse((await a.call('evaluate', { code: 'JSON.stringify((r => ({ x: r.x + 10, y: r.y + 10 }))(document.getElementById("thumb").getBoundingClientRect()))' })).out);
+const dr = await a.call('drag', { x: tr.x, y: tr.y, toX: tr.x + 150, toY: tr.y });
+const sliderVal = Number((await a.call('evaluate', { code: 'document.getElementById("slider-out").textContent' })).out);
+check('drag moves a pointer-event slider', sliderVal >= 140 && sliderVal <= 160, `${dr.out} -> ${sliderVal}`);
+snap = (await a.call('snapshot')).out;
+const allSnap = (await a.call('snapshot', { mode: 'all' })).out;
+const dd = await a.call('drag', { ref: refOf(snap, 'button "Card"'), toRef: refOf(allSnap, 'region "Drop zone"') });
+check('drag does HTML5 drag and drop', (await a.call('get_text', { selector: '#drop-out' })).out.includes('dropped card-1'), dd.out);
+
+const up = await a.call('upload_file', { ref: refOf(snap, '"Upload photo"'), paths: ['tests/site/data.json', 'tests/site/page2.html'] });
+const filesOut = (await a.call('get_text', { selector: '#files' })).out;
+check('upload_file through a label sets several files', filesOut.includes('data.json:') && filesOut.includes('page2.html:'), `${up.out}\n${filesOut}`);
+const missing = await a.call('upload_file', { ref: refOf(snap, '"Upload photo"'), paths: ['tests/site/nope.txt'] });
+check('upload_file rejects missing files before touching the page', missing.isError && /nope\.txt/.test(missing.out), missing.out);
+const ch = await a.call('click', { ref: refOf(snap, 'button "Pick via chooser"') });
+check('a file chooser is intercepted and reported', /file chooser opened/.test(ch.out), ch.out);
+await a.call('upload_file', { paths: ['tests/site/data.json'] });
+check('upload_file fills the open chooser', (await a.call('get_text', { selector: '#files' })).out.includes('chooser:data.json'));
+
+const al = await a.call('click', { ref: refOf(snap, 'button "Alert"') });
+check('alert is accepted and reported', /Dialog alert\("hi there"\) was accepted/.test(al.out) && (await a.call('get_text', { selector: '#dlg' })).out.includes('after alert'), al.out);
+const cf = await a.call('click', { ref: refOf(snap, 'button "Confirm"'), dialog: 'dismiss' });
+check('confirm can be dismissed', /dismissed/.test(cf.out) && (await a.call('get_text', { selector: '#dlg' })).out.includes('confirm=false'), cf.out);
+await a.call('click', { ref: refOf(snap, 'button "Confirm"') });
+check('confirm is accepted by default', (await a.call('get_text', { selector: '#dlg' })).out.includes('confirm=true'));
+await a.call('click', { ref: refOf(snap, 'button "Prompt"'), promptText: 'Huan' });
+check('prompt gets promptText', (await a.call('get_text', { selector: '#dlg' })).out.includes('prompt=Huan'));
+
+const dialogRef = refOf(allSnap, 'dialog "Settings"');
+const zoom = await a.call('screenshot', { region: [0, 0, 100, 60] });
+check('screenshot region returns a zoomed crop', zoom.content[0]?.type === 'image' && /x zoom/.test(zoom.out), zoom.out);
+const zr = await a.call('screenshot', { ref: dialogRef });
+check('screenshot ref zooms to an element', zr.content[0]?.type === 'image' && /Region/.test(zr.out), zr.out);
+
+const scoped = (await a.call('snapshot', { ref: dialogRef })).out;
+check('snapshot ref outlines only that subtree', scoped.includes('Save settings') && !scoped.includes('Outside button') && !scoped.includes('Products'), scoped);
+
+const bt = await a.call('batch', { actions: [
+  { tool: 'fill', args: { ref: refOf(scoped, 'textbox "Nickname"'), value: 'neo' } },
+  { tool: 'click', args: { ref: refOf(scoped, 'button "Save settings"') } },
+  { tool: 'get_text', args: { selector: '#saved' } },
+] });
+check('batch runs actions in order', /\[3\] get_text: [\s\S]*saved neo/.test(bt.out), bt.out);
+const bterr = await a.call('batch', { actions: [{ tool: 'click', args: { ref: 'e99999' } }, { tool: 'get_text', args: {} }] });
+check('batch stops at the first error', bterr.isError && /not run/.test(bterr.out), bterr.out);
+await a.call('navigate', { url: `${BASE}/net.html` });
+}
+
 // --- per-session tabs
 await b.call('navigate', { url: `${BASE}/page2.html` });
 const aPath = await a.call('evaluate', { code: 'location.pathname' });
