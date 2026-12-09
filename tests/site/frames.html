@@ -1,0 +1,20 @@
+<!doctype html><html><head><title>Frames</title>
+<style>
+  body { font: 14px sans-serif; margin: 20px; }
+  iframe { width: 420px; height: 130px; border: 3px solid #888; padding: 4px; display: block; margin: 12px 0; }
+  #banner { position: fixed; left: 0; right: 0; bottom: 0; height: 120px; background: rgba(0,0,0,.85); color: #fff; }
+  #covered { position: fixed; left: 30px; bottom: 40px; }
+</style></head><body>
+<h1>Frames</h1>
+<button disabled>Disabled action</button>
+<iframe title="Same origin" src="frame-child.html"></iframe>
+<div style="height: 900px"></div>
+<iframe id="xo" title="Cross origin"></iframe>
+<div style="height: 300px"></div>
+<button id="covered" onclick="this.textContent = 'covered clicked'">Covered action</button>
+<div id="banner" onclick="this.dataset.hit = '1'">We use cookies <button id="close" onclick="event.stopPropagation(); this.parentElement.remove()">Accept cookies</button></div>
+<script>
+  // Another site (127.0.0.1 vs localhost), so Chrome runs it out of process.
+  document.getElementById('xo').src = `${location.protocol}//127.0.0.1:${location.port}/frame-child.html?xo`;
+</script>
+</body></html>

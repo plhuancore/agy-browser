@@ -281,6 +281,7 @@ function describeEmulation(e) {
 chrome.debugger.onDetach.addListener(({ tabId }) => attached.delete(tabId));
 chrome.tabs.onRemoved.addListener((tabId) => {
   attached.delete(tabId);
+  frameLinks.delete(tabId);
   fileChoosers.delete(tabId);
   dialogNotes.delete(tabId);
   consoleLogs.delete(tabId);
@@ -438,8 +439,123 @@ async function settle(tabId) {
   if (tab?.status === 'loading') await waitLoad(tabId, 10000);
 }
 
-async function locate(tabId, ref) {
-  return inPage(tabId, pageLocate, ref);
+// Refs: "e12" is in the top frame, "f5e12" is e12 in frame 5 (an iframe).
+function parseRef(ref) {
+  const m = /^(?:f(\d+))?(e\d+)$/.exec(String(ref));
+  if (!m) throw new Error(`Bad ref "${ref}"; use a ref from snapshot, like e12 or f3e5`);
+  return { frameId: m[1] ? Number(m[1]) : 0, local: m[2] };
+}
+
+async function inFrame(tabId, frameId, func, ...args) {
+  let res;
+  try {
+    [res] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, func, args });
+  } catch (e) {
+    if (frameId && /frame|No tab/i.test(e.message)) throw new Error(`Frame ${frameId} is gone; take a new snapshot`);
+    throw e;
+  }
+  const out = res?.result;
+  if (out?.error) throw new Error(out.error);
+  return out;
+}
+
+// tabId -> Map(frameId -> token). A token "P.n" names the n-th iframe element of frame P,
+// recorded by the last snapshot; it is how a child frame's coordinates are mapped to the tab.
+const frameLinks = new Map();
+
+function frameChain(tabId, frameId) {
+  const chain = []; // [{ parent, token }] from the frame up to the top
+  const links = frameLinks.get(tabId);
+  for (let f = frameId; f !== 0; ) {
+    const token = links?.get(f);
+    if (!token) throw new Error(`Frame ${f} is not linked to its iframe; take a new snapshot`);
+    const parent = Number(token.split('.')[0]);
+    chain.push({ parent, token });
+    f = parent;
+  }
+  return chain;
+}
+
+// Map a point in a frame to tab viewport coordinates, checking each iframe is not covered.
+async function toTabPoint(tabId, frameId, pt, check) {
+  for (const { parent, token } of frameChain(tabId, frameId)) {
+    pt = await inFrame(tabId, parent, pageFrameOffset, token, pt.x, pt.y, check);
+  }
+  return pt;
+}
+
+// Viewport point for a ref, scrolled into view. With check, fails if the element is disabled
+// or covered at every point tried (agent-browser style), instead of clicking whatever is on top.
+async function locate(tabId, ref, check = false) {
+  const { frameId, local } = parseRef(ref);
+  // Bring the iframes into view first so the element's own scroll isn't undone.
+  if (frameId) {
+    for (const { parent, token } of frameChain(tabId, frameId).reverse()) {
+      await inFrame(tabId, parent, pageFrameIntoView, token);
+    }
+  }
+  const pt = await inFrame(tabId, frameId, pageLocate, local, check);
+  return toTabPoint(tabId, frameId, pt, check);
+}
+
+async function rectOf(tabId, ref) {
+  const { frameId, local } = parseRef(ref);
+  const r = await inFrame(tabId, frameId, pageRect, local);
+  const tl = await toTabPoint(tabId, frameId, { x: r.x, y: r.y }, false);
+  return { x: tl.x, y: tl.y, width: r.width, height: r.height };
+}
+
+// Outline of every frame, stitched so each iframe's content sits under its iframe line.
+async function snapshotFrames(tabId, opts) {
+  const root = opts.ref ? parseRef(opts.ref) : { frameId: 0, local: null };
+  const listened = await chrome.scripting
+    .executeScript({ target: { tabId, allFrames: true }, func: pageFrameListen })
+    .catch(() => [{ frameId: 0 }]);
+  const frameIds = listened.map((r) => r.frameId);
+  const outlines = new Map();
+  await Promise.all(
+    frameIds.map(async (frameId) => {
+      const args = { ...opts, frameId, ref: frameId === root.frameId ? root.local : null };
+      try {
+        outlines.set(frameId, await inFrame(tabId, frameId, pageSnapshot, args));
+      } catch (e) {
+        if (frameId === root.frameId) throw e;
+      }
+    }),
+  );
+  const hasFrames = [...outlines.values()].some((o) => o.lines.some((l) => l.includes('\u0001')));
+  const links = new Map();
+  if (hasFrames) {
+    await sleep(40); // let the tokens posted to child frames arrive
+    const tokens = await chrome.scripting
+      .executeScript({ target: { tabId, allFrames: true }, func: () => window.__ccMyToken ?? null })
+      .catch(() => []);
+    for (const t of tokens) if (t.result && t.frameId) links.set(t.frameId, t.result);
+  }
+  frameLinks.set(tabId, links);
+  const byToken = new Map([...links].map(([f, t]) => [t, f]));
+  let truncated = false;
+  const expand = (frameId, indent, seen) => {
+    const o = outlines.get(frameId);
+    if (!o) return [`${indent}(frame content not available)`];
+    truncated ||= o.truncated;
+    return o.lines.flatMap((line) => {
+      const i = line.indexOf('\u0001');
+      if (i < 0) return [indent + line];
+      const child = byToken.get(line.slice(i + 1));
+      const pad = indent + line.slice(0, i);
+      if (child == null || seen.has(child)) return [`${pad}(frame content not available)`];
+      return expand(child, pad, new Set(seen).add(child));
+    });
+  };
+  const top = outlines.get(root.frameId);
+  let body = expand(root.frameId, '', new Set([root.frameId])).join('\n');
+  if (body.length > opts.maxChars) {
+    body = body.slice(0, opts.maxChars);
+    truncated = true;
+  }
+  return `${top.header}${opts.ref ? `Scope: ${opts.ref}\n` : ''}\n${body || '(no matching elements)'}` +
+    `${truncated ? '\n… truncated; use viewportOnly, snapshot { ref } or a larger maxChars' : ''}`;
 }
 
 function overlay(tabId, cmd) {
@@ -716,7 +832,7 @@ const TOOLS = {
 
   async snapshot(p) {
     const tab = await resolveTab(p);
-    return text(await inPage(tab.id, pageSnapshot, {
+    return text(await snapshotFrames(tab.id, {
       ref: p.ref || null,
       mode: p.mode || 'interactive',
       viewportOnly: !!p.viewportOnly,
@@ -728,7 +844,7 @@ const TOOLS = {
     const tab = await resolveTab(p);
     await attach(tab.id);
     let { x, y } = p;
-    if (p.ref) ({ x, y } = await locate(tab.id, p.ref));
+    if (p.ref) ({ x, y } = await locate(tab.id, p.ref, !p.force));
     if (x == null || y == null) throw new Error('Provide ref, or x and y');
     await moveCursor(tab.id, x, y);
     const modifiers = parseModifiers(p.modifiers);
@@ -771,6 +887,9 @@ const TOOLS = {
     if (p.ref) {
       // The ref may be the visible "Upload" button or label; find its file input.
       const token = `u${Date.now()}`;
+      if (parseRef(p.ref).frameId) {
+        throw new Error('That upload field is in an iframe: click its upload button, then call upload_file without ref.');
+      }
       const found = await inPage(tab.id, pageMarkFileInput, p.ref, token);
       const { root } = await cdp(tab.id, 'DOM.getDocument', { depth: 0 });
       const { nodeId } = await cdp(tab.id, 'DOM.querySelector', { nodeId: root.nodeId, selector: `[data-cc-upload="${token}"]` });
@@ -820,7 +939,18 @@ const TOOLS = {
     const tab = await resolveTab(p);
     const fields = p.fields || [{ ref: p.ref, value: p.value }];
     if (!fields.every((f) => f.ref)) throw new Error('Provide ref and value, or fields');
-    const results = await inPage(tab.id, pageFill, fields);
+    // Fields may live in different frames; fill each frame's fields in one call.
+    const byFrame = new Map();
+    fields.forEach((f, i) => {
+      const { frameId, local } = parseRef(f.ref);
+      if (!byFrame.has(frameId)) byFrame.set(frameId, []);
+      byFrame.get(frameId).push({ i, ref: local, shown: f.ref, value: f.value });
+    });
+    const results = [];
+    for (const [frameId, list] of byFrame) {
+      const out = await inFrame(tab.id, frameId, pageFill, list.map(({ ref, value }) => ({ ref, value })));
+      list.forEach((f, k) => (results[f.i] = out[k].replace(f.ref, f.shown)));
+    }
     return text(results.join('\n'));
   },
 
@@ -828,12 +958,12 @@ const TOOLS = {
     const tab = await resolveTab(p);
     await attach(tab.id);
     if (p.ref) {
-      const { x, y } = await locate(tab.id, p.ref);
+      const { x, y } = await locate(tab.id, p.ref, !p.force);
       await moveCursor(tab.id, x, y);
       await mouseClick(tab.id, x, y);
       overlay(tab.id, { type: 'click', x, y });
     }
-    if (p.clear) await inPage(tab.id, pageSelectFocused);
+    if (p.clear) await inFrame(tab.id, p.ref ? parseRef(p.ref).frameId : 0, pageSelectFocused);
     await cdp(tab.id, 'Input.insertText', { text: p.text });
     if (p.submit) {
       await pressKey(tab.id, 'Enter');
@@ -879,7 +1009,7 @@ const TOOLS = {
     await attach(tab.id);
     let region = null;
     if (p.ref) {
-      region = await inPage(tab.id, pageRect, p.ref);
+      region = await rectOf(tab.id, p.ref);
       const pad = p.padding ?? 8;
       region = { x: region.x - pad, y: region.y - pad, width: region.width + 2 * pad, height: region.height + 2 * pad };
     } else if (p.region) {
@@ -1057,7 +1187,10 @@ const TOOLS = {
     }
     const deadline = Date.now() + (p.timeout ?? 10000);
     while (Date.now() < deadline) {
-      const found = await inPage(tab.id, (t) => document.body?.innerText.includes(t), p.text).catch(() => false);
+      const found = await chrome.scripting
+        .executeScript({ target: { tabId: tab.id, allFrames: true }, func: (t) => !!document.body?.innerText.includes(t), args: [p.text] })
+        .then((rs) => rs.some((r) => r.result))
+        .catch(() => false);
       if (found) return text(`Found "${p.text}"`);
       await sleep(250);
     }
@@ -1094,7 +1227,25 @@ function pageSnapshot(opts) {
     'link', 'button', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'slider', 'spinbutton', 'switch',
     'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'file', 'heading', 'img',
   ]);
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'svg', 'IFRAME']);
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'svg']);
+  const prefix = opts.frameId ? `f${opts.frameId}` : '';
+  // Give each iframe a token and tell its document; the extension uses it to stitch the frame's
+  // outline in here and to map the frame's coordinates.
+  S.frameTokens ||= new WeakMap();
+  S.frames ||= new Map();
+  S.fn ||= 0;
+  const tagFrame = (el) => {
+    let token = S.frameTokens.get(el);
+    if (!token) {
+      token = `${opts.frameId}.${++S.fn}`;
+      S.frameTokens.set(el, token);
+    }
+    S.frames.set(token, new WeakRef(el));
+    try {
+      el.contentWindow?.postMessage({ __ccFrameToken: token }, '*');
+    } catch {}
+    return token;
+  };
   const INPUT_ROLES = {
     checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', reset: 'button', image: 'button',
     range: 'slider', file: 'file', search: 'searchbox', number: 'spinbutton',
@@ -1148,7 +1299,7 @@ function pageSnapshot(opts) {
     let s = role === 'heading' ? `heading h${level}` : role;
     const name = nameOf(el);
     if (name) s += ` "${name}"`;
-    s += ` [ref=${refOf(el)}]`;
+    s += ` [ref=${prefix}${refOf(el)}]`;
     if (role === 'link') {
       const href = el.getAttribute('href');
       if (href && !href.startsWith('javascript:')) s += ` -> ${clean(href, 100)}`;
@@ -1191,6 +1342,15 @@ function pageSnapshot(opts) {
     if (truncated || SKIP.has(el.tagName) || el.getAttribute('aria-hidden') === 'true') return;
     const style = getComputedStyle(el);
     if (style.display === 'none') return;
+    if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      const r = el.getBoundingClientRect();
+      if (style.visibility === 'hidden' || r.width < 2 || r.height < 2 || (opts.viewportOnly && !onScreen(r))) return;
+      const name = clean(el.title || el.name || el.getAttribute('aria-label') || '');
+      const src = el.getAttribute('src');
+      emit(depth, `iframe${name ? ` "${name}"` : ''}${src ? ` -> ${clean(src, 100)}` : ''}`);
+      if (!truncated) lines.push('  '.repeat(depth + 1) + '\u0001' + tagFrame(el));
+      return;
+    }
     const role = roleOf(el, style, parentPointer);
     let next = depth;
     if (role && (all || INTERACTIVE.has(role) || role === 'heading') && style.visibility !== 'hidden') {
@@ -1239,7 +1399,7 @@ function pageSnapshot(opts) {
   const header =
     `Page: ${document.title}\nURL: ${location.href}\n` +
     `Viewport: ${innerWidth}x${innerHeight}, scrolled ${Math.round(scrollY)}/${Math.max(0, document.documentElement.scrollHeight - innerHeight)}px\n`;
-  return `${header}${opts.ref ? `Scope: ${opts.ref}\n` : ''}\n${lines.join('\n') || '(no matching elements)'}${truncated ? '\n… truncated; use viewportOnly or a larger maxChars' : ''}`;
+  return { header, lines, truncated };
 }
 
 function pageOverlay(cmd) {
@@ -1351,12 +1511,105 @@ function pageMarkFileInput(ref, token) {
   return { multiple: input.multiple };
 }
 
-function pageLocate(ref) {
+function pageLocate(ref, check) {
   const el = window.__cc?.els.get(ref)?.deref();
   if (!el?.isConnected) return { error: `Ref ${ref} not found; take a new snapshot` };
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  const center = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  if (!check) return center;
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+    return { error: `${ref} is disabled; wait for it to be enabled (wait_for), or pass force: true` };
+  }
+  if (r.width < 1 || r.height < 1) return { error: `${ref} has no size (hidden); take a new snapshot` };
+  // Hit test through open shadow roots; the cc overlay has pointer-events: none so it never hits.
+  const hitAt = (x, y) => {
+    let h = document.elementFromPoint(x, y);
+    while (h?.shadowRoot) {
+      const inner = h.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === h) break;
+      h = inner;
+    }
+    return h;
+  };
+  const within = (node, target) => {
+    for (let n = node; n; n = n.parentNode || n.host) if (n === target) return true;
+    return false;
+  };
+  // A click lands on el if the topmost element is el, inside it, an ancestor of it (el lets
+  // clicks through), or a label for it.
+  const reaches = (h) =>
+    h && (within(h, el) || within(el, h) || (h.closest?.('label') && h.closest('label').control === el));
+  const vw = innerWidth;
+  const vh = innerHeight;
+  const points = [[0.5, 0.5], [0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75], [0.5, 0.2], [0.5, 0.8]]
+    .map(([fx, fy]) => ({ x: r.left + r.width * fx, y: r.top + r.height * fy }))
+    .filter((p) => p.x >= 0 && p.y >= 0 && p.x < vw && p.y < vh);
+  if (!points.length) return { error: `${ref} is outside the viewport and could not be scrolled into view` };
+  let blocker = null;
+  for (const p of points) {
+    const h = hitAt(p.x, p.y);
+    if (reaches(h)) return p;
+    blocker ||= h;
+  }
+  const what = blocker
+    ? `<${blocker.tagName.toLowerCase()}${blocker.id ? `#${blocker.id}` : ''}${
+        typeof blocker.className === 'string' && blocker.className.trim() ? `.${blocker.className.trim().split(/\s+/)[0]}` : ''
+      }>${(blocker.innerText || '').trim() ? ` "${blocker.innerText.trim().replace(/\s+/g, ' ').slice(0, 50)}"` : ''}`
+    : 'another element';
+  return {
+    error: `${ref} is covered by ${what}, so a click would land on that instead. ` +
+      'Close or dismiss it (or scroll), then retry; pass force: true to click anyway.',
+  };
+}
+
+// Runs in every frame: remember the token the parent frame posts for this document.
+function pageFrameListen() {
+  if (!window.__ccFrameListen) {
+    window.__ccFrameListen = true;
+    addEventListener('message', (e) => {
+      if (e.source && e.source === window.parent && e.source !== window && e.data?.__ccFrameToken) {
+        window.__ccMyToken = e.data.__ccFrameToken;
+      }
+    });
+  }
+  return true;
+}
+
+function pageFrameIntoView(token) {
+  const el = window.__cc?.frames?.get(token)?.deref();
+  if (!el?.isConnected) return { error: 'The iframe is gone; take a new snapshot' };
+  const r = el.getBoundingClientRect();
+  if (r.top < 0 || r.left < 0 || r.bottom > innerHeight || r.right > innerWidth) {
+    el.scrollIntoView({ block: r.height > innerHeight ? 'start' : 'center', inline: 'nearest', behavior: 'instant' });
+  }
+  return true;
+}
+
+// Point (x, y) inside the iframe `token` -> point in this frame's viewport.
+function pageFrameOffset(token, x, y, check) {
+  const el = window.__cc?.frames?.get(token)?.deref();
+  if (!el?.isConnected) return { error: 'The iframe is gone; take a new snapshot' };
+  const at = () => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      x: r.left + el.clientLeft + parseFloat(cs.paddingLeft) + x,
+      y: r.top + el.clientTop + parseFloat(cs.paddingTop) + y,
+    };
+  };
+  let p = at();
+  if (p.y < 0 || p.y >= innerHeight || p.x < 0 || p.x >= innerWidth) {
+    scrollBy({ left: p.x < 0 || p.x >= innerWidth ? p.x - innerWidth / 2 : 0, top: p.y < 0 || p.y >= innerHeight ? p.y - innerHeight / 2 : 0, behavior: 'instant' });
+    p = at();
+  }
+  if (check) {
+    const h = document.elementFromPoint(p.x, p.y);
+    if (h && h !== el) {
+      return { error: `The iframe is covered by <${h.tagName.toLowerCase()}${h.id ? `#${h.id}` : ''}> at that point; dismiss it, or pass force: true` };
+    }
+  }
+  return p;
 }
 
 function pageFill(fields) {

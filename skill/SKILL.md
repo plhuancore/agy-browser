@@ -61,7 +61,8 @@ Actions do not return a snapshot. Take one yourself when you need to see the new
 
 - Refs (`e12`) stay valid as long as the element is still on the page, and survive other DOM updates.
 - After navigation or a big re-render, a ref error says "take a new snapshot". Do that rather than guessing.
-- Elements inside iframes are not listed. Use `evaluate`, or open the iframe URL in its own tab.
+- Elements inside iframes (also cross-origin) are listed under their `iframe` line with refs like `f3e5`; use them like any ref. `evaluate` and `get_text` only see the top frame.
+- A ref `click` (and `type { ref }`) fails if the element is disabled or covered, and the error names what covers it (cookie banner, modal, overlay). Dismiss that first; use `force: true` only when you mean to click whatever is on top.
 - `clickable "..."` entries are non-semantic elements with a pointer cursor (custom buttons). They are usually the right click target when there is no `button`.
 
 ## Debugging a web app

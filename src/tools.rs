@@ -86,7 +86,8 @@ pub fn list() -> Vec<Value> {
             "snapshot",
             "Text outline of the page with refs for interactive elements, e.g. `button \"Sign in\" [ref=e7]`. \
              mode \"interactive\" (default) lists controls and headings; \"all\" also lists text, images and landmarks. \
-             Pass `ref` to outline only that element's subtree (a dialog, form, menu or list).",
+             Pass `ref` to outline only that element's subtree (a dialog, form, menu or list). \
+             iframes are included (also cross-origin): their elements have refs like f3e5, used like any other ref.",
             json!({
                 "ref": { "type": "string", "description": "Only this element and its contents." },
                 "mode": { "type": "string", "enum": ["interactive", "all"] },
@@ -97,7 +98,9 @@ pub fn list() -> Vec<Value> {
         ),
         tool(
             "click",
-            "Click an element by ref, or at viewport coordinates x/y (CSS pixels, as in screenshot).",
+            "Click an element by ref, or at viewport coordinates x/y (CSS pixels, as in screenshot). \
+             A ref click fails, instead of clicking something else, if the element is disabled or covered \
+             (cookie banner, modal, overlay); the error names what covers it.",
             json!({
                 "ref": { "type": "string" },
                 "x": { "type": "number" },
@@ -105,6 +108,7 @@ pub fn list() -> Vec<Value> {
                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
                 "double": { "type": "boolean" },
                 "modifiers": { "type": "string", "description": "Keys held during the click, e.g. \"Shift\", \"Meta\" (Cmd), \"Ctrl+Shift\"." },
+                "force": { "type": "boolean", "description": "Click the ref's position even if it is disabled or covered." },
             }),
             &[],
         ),
@@ -173,6 +177,7 @@ pub fn list() -> Vec<Value> {
                 "ref": { "type": "string" },
                 "clear": { "type": "boolean", "description": "Select existing content first so it is replaced." },
                 "submit": { "type": "boolean", "description": "Press Enter afterwards." },
+                "force": { "type": "boolean", "description": "Click into ref even if it looks disabled or covered." },
             }),
             &["text"],
         ),

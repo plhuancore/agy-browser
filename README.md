@@ -62,11 +62,11 @@ You need Rust (`cargo`) and Chrome. Running the tests also needs Node.js and Pyt
 | `navigate` | A URL, or `back` / `forward` / `reload`; waits for the page to load |
 | `wait_for` | Wait for some text to appear, or for a number of ms |
 | **Reading the page** | |
-| `snapshot` | Outline of the page with refs (`mode: all` adds text; `ref` limits it to one part, such as a dialog or form) |
+| `snapshot` | Outline of the page with refs (`mode: all` adds text; `ref` limits it to one part, such as a dialog or form). Includes iframes, also cross-origin ones; their refs look like `f3e5` |
 | `get_text` | Visible text of the page, or of the element matching `selector` |
 | `screenshot` | Image of the viewport; `ref` or `region: [x0, y0, x1, y1]` zooms in on one area at full resolution |
 | **Acting** | |
-| `click` | By `ref` or at `x,y` (CSS px, matching the screenshot); `modifiers: "Shift"`, `"Meta"`… to hold keys during the click |
+| `click` | By `ref` or at `x,y` (CSS px, matching the screenshot); `modifiers: "Shift"`, `"Meta"`… to hold keys during the click. A ref click fails if the element is disabled or covered (cookie banner, modal) and names what covers it; `force: true` clicks anyway |
 | `fill` | Set inputs, selects and checkboxes, one field or several (`fields`) |
 | `type`, `press_key` | Real keyboard input through CDP (`Meta+a`, `Tab Tab Enter`…) |
 | `hover` | Move the mouse onto a `ref` or `x,y` to open hover menus and tooltips |
@@ -111,7 +111,7 @@ While the agent drives a tab, the tab's border glows and a simulated cursor move
 tests/run.sh
 ```
 
-This runs 55 end-to-end checks (tabs and groups, focus, forms, per-session tabs, console, network, device emulation, hover, drag and drop, file upload, dialogs, batch, hub handover) against headless Chrome for Testing. The first run downloads Chrome for Testing into `tests/.cache`. The tests use their own ports (`HUB_PORT=8797`, `SITE_PORT=8811`), so they don't affect a running agent session.
+This runs 65 end-to-end checks (tabs and groups, focus, forms, per-session tabs, console, network, device emulation, hover, drag and drop, file upload, dialogs, batch, iframes, covered and disabled elements, hub handover) against headless Chrome for Testing. The first run downloads Chrome for Testing into `tests/.cache`. The tests use their own ports (`HUB_PORT=8797`, `SITE_PORT=8811`), so they don't affect a running agent session.
 
 ## Troubleshooting
 
@@ -124,7 +124,8 @@ This runs 55 end-to-end checks (tabs and groups, focus, forms, per-session tabs,
 
 ## Current limitations
 
-- Snapshots don't go into iframes; open shadow DOM is included.
+- Closed shadow DOM is not listed (open shadow DOM is). `get_text` reads only the top frame.
+- `upload_file` with a ref doesn't work inside iframes; click the upload button and call it without ref.
 - In a tab with the debugger attached, file choosers are intercepted so `upload_file` can fill them. If the agent `tab_select`s one of your tabs, clicking an upload button there shows no file picker until the tab is closed or Chrome detaches the debugger.
 - No GIF recording like Claude in Chrome.
 - While the agent is acting, Chrome shows the "cc-in-chrome bridge started debugging this browser" bar. `chrome.debugger` requires it, and Claude in Chrome has it too.

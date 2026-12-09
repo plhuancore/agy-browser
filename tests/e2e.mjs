@@ -229,6 +229,41 @@ check('batch stops at the first error', bterr.isError && /not run/.test(bterr.ou
 await a.call('navigate', { url: `${BASE}/net.html` });
 }
 
+// --- iframes and covered clicks
+{
+const anyRef = (snapshot, label) => snapshot.split('\n').find((l) => l.includes(label))?.match(/ref=(f?\d*e\d+)/)?.[1];
+await a.call('navigate', { url: `${BASE}/frames.html` });
+let fs = (await a.call('snapshot')).out;
+const frameLines = fs.split('\n').filter((l) => /ref=f\d+e\d+/.test(l));
+check('snapshot includes same-origin and cross-origin iframes', /iframe "Same origin"/.test(fs) && /iframe "Cross origin"/.test(fs) && frameLines.filter((l) => l.includes('Child save')).length === 2, fs);
+const saves = frameLines.filter((l) => l.includes('Child save')).map((l) => l.match(/ref=(f\d+e\d+)/)[1]);
+const names = frameLines.filter((l) => l.includes('Child name')).map((l) => l.match(/ref=(f\d+e\d+)/)[1]);
+const ff = await a.call('fill', { fields: [{ ref: names[0], value: 'neo' }] });
+await a.call('click', { ref: saves[0] });
+await a.call('type', { ref: names[1], text: 'trin', clear: true });
+const fc = await a.call('click', { ref: saves[1] });
+fs = (await a.call('snapshot')).out;
+check('fill and click inside a same-origin iframe', fs.includes('button "saved neo"'), `${ff.out}\n${fs}`);
+check('type and click inside a cross-origin iframe', fs.includes('button "saved trin (xo)"'), `${fc.out}\n${fs}`);
+check('wait_for finds text inside iframes', !(await a.call('wait_for', { text: 'saved trin (xo)', timeout: 2000 })).isError);
+const scopedFrame = (await a.call('snapshot', { ref: saves[1] })).out;
+check('snapshot ref works on an iframe ref', scopedFrame.includes('saved trin') && !scopedFrame.includes('Frames'), scopedFrame);
+const shotFrame = await a.call('screenshot', { ref: names[1] });
+check('screenshot ref zooms into an iframe element', shotFrame.content[0]?.type === 'image', shotFrame.out);
+
+const dis = await a.call('click', { ref: anyRef(fs, 'Disabled action') });
+check('click on a disabled element fails', dis.isError && /disabled/.test(dis.out), dis.out);
+const cov = await a.call('click', { ref: anyRef(fs, 'Covered action') });
+check('click on a covered element fails and names the cover', cov.isError && /covered by <div#banner>/.test(cov.out), cov.out);
+const forced = await a.call('click', { ref: anyRef(fs, 'Covered action'), force: true });
+const bannerHit = (await a.call('evaluate', { code: 'document.getElementById("banner").dataset.hit || ""' })).out;
+check('force clicks anyway (the cover gets it)', !forced.isError && bannerHit === '1', `${forced.out} / ${bannerHit}`);
+await a.call('click', { ref: anyRef(fs, 'button "Accept cookies"') });
+const ok = await a.call('click', { ref: anyRef(fs, 'Covered action') });
+check('click works once the cover is gone', !ok.isError && (await a.call('evaluate', { code: 'document.getElementById("covered").textContent' })).out === 'covered clicked', ok.out);
+await a.call('navigate', { url: `${BASE}/net.html` });
+}
+
 // --- per-session tabs
 await b.call('navigate', { url: `${BASE}/page2.html` });
 const aPath = await a.call('evaluate', { code: 'location.pathname' });
