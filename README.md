@@ -1,104 +1,130 @@
 # cc-in-chrome
 
-Cho AI agent (Claude Code, agy, …) điều khiển **Chrome thật của bạn** (giữ nguyên đăng nhập, cookie), cùng kiến trúc với Claude in Chrome:
+Lets AI agents (Claude Code, agy, …) drive **your real Chrome**, with your logins and cookies, using the same architecture as Claude in Chrome:
 
 ```
 agent ──stdio (MCP)──> cc-in-chrome (Rust) ── hub WebSocket 127.0.0.1:8765
                                                  ▲ /ext            ▲ /peer
-                                      Chrome extension     các phiên agent khác
+                                      Chrome extension     other agent sessions
                                       (chrome.debugger + chrome.scripting)
 ```
 
-- Mỗi phiên agent có "tab hiện tại" riêng, nên nhiều agent chạy song song không giành tab của nhau.
-- Phiên agent đầu tiên chiếm cổng và làm **hub**. Các phiên sau tự nối vào hub qua `/peer`. Nếu hub tắt, phiên kế tiếp tự lên làm hub.
-- Hub chỉ nhận kết nối có Origin `chrome-extension://…` (ở `/ext`) hoặc không có Origin (process local, ở `/peer`), nên trang web không tự kết nối vào được.
+- Each agent session has its own "current tab", so agents running in parallel don't take each other's tabs.
+- The first agent session takes the port and becomes the **hub**. Later sessions connect to it through `/peer`. If the hub exits, the next session takes over.
+- The hub only accepts connections with a `chrome-extension://…` Origin (on `/ext`) or with no Origin (local processes, on `/peer`), so web pages can't connect to it.
 
-## Vì sao nhanh hơn Playwright MCP
+## Why it's faster than Playwright MCP
 
-- Không khởi động trình duyệt mới mà gắn vào Chrome đang mở.
-- `snapshot` được tạo ngay trong trang (mất vài ms), chỉ liệt kê phần tử tương tác kèm `ref`, không dump cả cây accessibility.
-- Thao tác xong không tự snapshot lại; agent chỉ snapshot khi cần.
-- `fill` điền nhiều trường trong một lần gọi.
+- It attaches to the Chrome you already have open instead of launching a new browser.
+- `snapshot` is built inside the page in a few milliseconds and lists only interactive elements with a `ref`, instead of dumping the whole accessibility tree.
+- Actions don't take a snapshot afterwards; the agent takes one only when it needs to.
+- `fill` sets several fields in one call.
 
-Số liệu đo trên trang test: snapshot ~10ms, fill 3 trường ~5ms, click ~130ms, screenshot ~25–180ms.
+Measured on the test page: snapshot ~10ms, filling 3 fields ~5ms, click ~130ms, screenshot ~25–180ms.
 
-## Cài đặt
+## Install
 
-1. Build server:
+You need Rust (`cargo`) and Chrome. Running the tests also needs Node.js and Python 3.
+
+1. Build the server (from the repo folder):
    ```sh
    cargo build --release
    ```
-2. Nạp extension: mở `chrome://extensions`, bật **Developer mode**, chọn **Load unpacked** rồi trỏ tới thư mục `extension/`.
-   Khi agent đang chạy, icon extension hiện badge **ON**.
-3. Khai báo trong `~/.gemini/antigravity-cli/mcp_config.json`:
-   ```json
-   "cc-in-chrome": {
-     "command": "/Users/huanpham/MyProjects/cc-in-chrome/target/release/cc-in-chrome"
-   }
-   ```
-
-4. Cài skill để agent biết cách dùng tool hiệu quả:
+2. Load the extension: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the `extension/` folder.
+   While an agent is running, the extension icon shows an **ON** badge.
+3. Register the MCP server with your agent (replace `<repo>` with the absolute path of this repo):
+   - **agy** (`~/.gemini/antigravity-cli/mcp_config.json`, under `mcpServers`):
+     ```json
+     "cc-in-chrome": {
+       "command": "<repo>/target/release/cc-in-chrome"
+     }
+     ```
+   - **Claude Code**:
+     ```sh
+     claude mcp add cc-in-chrome -s user -- <repo>/target/release/cc-in-chrome
+     ```
+4. Install the skill so the agent knows how to use the tools well:
    ```sh
-   ln -s /Users/huanpham/MyProjects/cc-in-chrome/skill ~/.gemini/skills/cc-in-chrome
+   ln -s <repo>/skill ~/.gemini/skills/cc-in-chrome   # agy
+   ln -s <repo>/skill ~/.claude/skills/cc-in-chrome   # Claude Code
    ```
 
-Sau khi sửa `extension/background.js`, bấm **Reload** extension trong `chrome://extensions`.
+### After updating the code
+
+- Changed `extension/`: click **Reload** on the extension in `chrome://extensions`.
+- Changed `src/`: run `cargo build --release` again, then restart the agent so it runs the new binary and sees new tools.
 
 ## Tools
 
-| Tool | Việc |
+| Tool | What it does |
 |---|---|
-| `tabs_list`, `tab_new`, `tab_select`, `tab_close` | Quản lý tab. Tab agent mở được gom vào tab group **cc-in-chrome**; các tool khác mặc định chạy trên tab hiện tại |
-| `navigate` | URL, hoặc `back` / `forward` / `reload`; chờ trang load xong |
-| `snapshot` | Dàn ý trang kèm ref (`mode: all` để có thêm text; `ref` để chỉ lấy một vùng như dialog, form) |
-| `click` | Theo `ref` hoặc toạ độ `x,y` (CSS px, khớp với screenshot); `modifiers: "Shift"`, `"Meta"`… để giữ phím khi click |
-| `hover` | Rê chuột lên `ref` hoặc `x,y` để mở menu hover, tooltip |
-| `drag` | Kéo từ `ref`/`x,y` tới `toRef`/`toX,toY`: slider, danh sách sắp xếp, canvas, và kéo thả HTML5 |
-| `upload_file` | Chọn file local cho ô upload (theo ref của input, label hoặc nút upload), hoặc cho hộp chọn file vừa mở; không hiện cửa sổ chọn file của hệ thống |
-| `fill` | Điền input/select/checkbox, một hoặc nhiều trường (`fields`) |
-| `type`, `press_key` | Gõ phím thật qua CDP (`Meta+a`, `Tab Tab Enter`…) |
-| `screenshot` | Ảnh viewport; `ref` hoặc `region: [x0, y0, x1, y1]` để phóng to chụp nét một vùng |
-| `batch` | Chạy nhiều tool trong một lần gọi (`actions: [{ tool, args }]`), dừng ở lỗi đầu tiên |
-| `scroll`, `get_text`, `evaluate`, `console_logs`, `wait_for` | |
-| `emulate` | Giả lập thiết bị như device toolbar của Chrome: viewport, DPR, mobile, touch, user agent, xoay ngang, dark mode. Có preset iPhone/Pixel/Galaxy/iPad/laptop/desktop hoặc tự đặt kích thước; `device: "off"` để tắt |
-| `network_requests`, `network_request` | Danh sách request (mặc định fetch/XHR/document, lọc theo regex, type, lỗi) và chi tiết header/body của từng request. Header cookie/authorization bị ẩn trừ khi truyền `showSecrets` |
+| `tabs_list`, `tab_new`, `tab_select`, `tab_close` | Manage tabs. Tabs the agent opens go into the **cc-in-chrome** tab group; other tools act on the current tab by default |
+| `navigate` | A URL, or `back` / `forward` / `reload`; waits for the page to load |
+| `wait_for` | Wait for some text to appear, or for a number of ms |
+| **Reading the page** | |
+| `snapshot` | Outline of the page with refs (`mode: all` adds text; `ref` limits it to one part, such as a dialog or form) |
+| `get_text` | Visible text of the page, or of the element matching `selector` |
+| `screenshot` | Image of the viewport; `ref` or `region: [x0, y0, x1, y1]` zooms in on one area at full resolution |
+| **Acting** | |
+| `click` | By `ref` or at `x,y` (CSS px, matching the screenshot); `modifiers: "Shift"`, `"Meta"`… to hold keys during the click |
+| `fill` | Set inputs, selects and checkboxes, one field or several (`fields`) |
+| `type`, `press_key` | Real keyboard input through CDP (`Meta+a`, `Tab Tab Enter`…) |
+| `hover` | Move the mouse onto a `ref` or `x,y` to open hover menus and tooltips |
+| `drag` | Drag from `ref`/`x,y` to `toRef`/`toX,toY`: sliders, sortable lists, canvases, and HTML5 drag and drop |
+| `scroll` | Scroll the page in a direction, or scroll a `ref` into view |
+| `upload_file` | Choose local files for an upload field (by the ref of the input, its label or the upload button), or for a file chooser that just opened; the native file picker never appears |
+| `batch` | Run several tools in one call (`actions: [{ tool, args }]`); stops at the first error |
+| **Debugging** | |
+| `evaluate` | Run a JavaScript expression in the page and return its JSON value (promises are awaited) |
+| `console_logs` | Console messages and exceptions of the tab, filtered by regex |
+| `network_requests`, `network_request` | List of requests (fetch/XHR/document by default, filtered by regex, type or failure) and the headers and bodies of one request. Cookie and authorization headers are hidden unless `showSecrets` is passed |
+| `emulate` | Device emulation like Chrome's device toolbar: viewport, DPR, mobile, touch, user agent, landscape, dark mode. Presets for iPhone/Pixel/Galaxy/iPad/laptop/desktop, or a custom size; `device: "off"` turns it off |
 
-Hộp thoại `alert` / `confirm` / `prompt` được tự trả lời (accept) nên tab không bao giờ bị treo, và kết quả được báo lại trong output của thao tác đã mở nó. Truyền `dialog: "dismiss"` hoặc `promptText` cho thao tác đó để trả lời khác.
+`alert` / `confirm` / `prompt` dialogs are answered automatically (accept), so the tab never blocks, and the answer is reported in the output of the action that opened the dialog. Pass `dialog: "dismiss"` or `promptText` to that action to answer differently.
 
-## Cấu hình
+## Configuration
 
-| Biến môi trường | Mặc định | |
+| Environment variable | Default | |
 |---|---|---|
-| `CC_IN_CHROME_PORT` | `8765` | Nếu đổi thì sửa luôn `PORT` trong `extension/background.js` |
-| `CC_IN_CHROME_EXTENSION_ID` | (trống) | Chỉ nhận extension có ID này |
-| `CC_IN_CHROME_NEW_WINDOW` | (trống) | Đặt `1` để tab mới mặc định mở trong cửa sổ riêng của cc-in-chrome (giống truyền `newWindow: true`) |
+| `CC_IN_CHROME_PORT` | `8765` | If you change it, also change `PORT` in `extension/background.js` |
+| `CC_IN_CHROME_EXTENSION_ID` | (empty) | Only accept the extension with this ID |
+| `CC_IN_CHROME_NEW_WINDOW` | (empty) | Set to `1` to open new tabs in cc-in-chrome's own window by default (same as passing `newWindow: true`) |
 
-## Hiệu ứng khi điều khiển
+## Separate window
 
-### Cửa sổ riêng
+By default, the agent's tabs open in the background in the window you are using. With `tab_new { newWindow: true }` (or `CC_IN_CHROME_NEW_WINDOW=1`), tabs open in a separate window named cc-in-chrome:
 
-Mặc định, tab của agent mở ở chế độ nền ngay trong cửa sổ bạn đang dùng. Với `tab_new { newWindow: true }` (hoặc biến môi trường `CC_IN_CHROME_NEW_WINDOW=1`), tab sẽ mở trong một cửa sổ riêng tên cc-in-chrome:
+- The window is created without taking focus, and all agent sessions share it.
+- The agent's tab is active in that window, so animations keep running and `screenshot` doesn't make your screen flash.
+- Don't minimize this window: Chrome stops painting the page and `screenshot` fails after 8 seconds.
 
-- Cửa sổ được tạo mà không lấy focus, và mọi phiên agent dùng chung cửa sổ này.
-- Tab của agent được active trong cửa sổ đó, nên animation vẫn chạy và chụp `screenshot` không làm màn hình của bạn chớp.
-- Không nên thu nhỏ (minimize) cửa sổ này: Chrome sẽ ngừng vẽ trang và `screenshot` báo lỗi sau 8 giây.
+## Visual feedback
 
-Khi agent điều khiển một tab, viền tab đó phát sáng và có con trỏ giả di chuyển tới chỗ click, kèm hiệu ứng gợn sóng. Viền sáng tự tắt sau 8 giây không có thao tác. Overlay không lọt vào `snapshot`, `get_text` hay `screenshot`, cũng không chặn click.
+While the agent drives a tab, the tab's border glows and a simulated cursor moves to where it clicks, with a ripple effect. The glow turns off after 8 seconds without actions. The overlay never shows up in `snapshot`, `get_text` or `screenshot`, and doesn't block clicks.
 
-- Đổi màu: sửa `COLOR` trong hàm `pageOverlay` (`extension/background.js`).
-- Tắt hẳn: đặt `SHOW_OVERLAY = false`. Mỗi lần click sẽ nhanh hơn khoảng 190ms vì không phải đợi con trỏ di chuyển.
+- Change the color: edit `COLOR` in `pageOverlay` (`extension/background.js`).
+- Turn it off: set `SHOW_OVERLAY = false`. Each click gets about 190ms faster because it no longer waits for the cursor to move.
 
-## Test
+## Tests
 
 ```sh
 tests/run.sh
 ```
 
-Lệnh này chạy 55 bài kiểm tra end-to-end (tab và group, focus, form, phân tách phiên, console, network, giả lập thiết bị, hover, kéo thả, upload file, hộp thoại, batch, chuyển giao hub) trên Chrome for Testing headless. Lần đầu nó tự tải Chrome for Testing vào `tests/.cache`. Test dùng cổng riêng (`HUB_PORT=8797`, `SITE_PORT=8811`) nên không ảnh hưởng phiên agent đang chạy.
+This runs 55 end-to-end checks (tabs and groups, focus, forms, per-session tabs, console, network, device emulation, hover, drag and drop, file upload, dialogs, batch, hub handover) against headless Chrome for Testing. The first run downloads Chrome for Testing into `tests/.cache`. The tests use their own ports (`HUB_PORT=8797`, `SITE_PORT=8811`), so they don't affect a running agent session.
 
-## Giới hạn hiện tại
+## Troubleshooting
 
-- Snapshot chưa đi vào iframe; shadow DOM dạng open thì có.
-- Trong tab đã gắn debugger, hộp chọn file bị chặn để `upload_file` điền thay. Nếu agent `tab_select` một tab của bạn, bấm upload trong tab đó sẽ không hiện cửa sổ chọn file cho đến khi đóng tab hoặc Chrome gỡ debugger.
-- Chưa có quay GIF như Claude in Chrome.
-- Khi đang thao tác, Chrome hiện thanh "cc-in-chrome bridge started debugging this browser". Đây là hành vi bắt buộc của `chrome.debugger` và Claude in Chrome cũng bị.
+| Symptom | Fix |
+|---|---|
+| Tools say "extension is not connected" and the icon has no **ON** badge | Check that "cc-in-chrome bridge" is enabled in `chrome://extensions`, click **Reload**, wait a few seconds and try again |
+| The agent doesn't see new tools, or still runs an old version | An old server process (including one from before the rename) may still hold port 8765. Find it with `lsof -iTCP:8765 -sTCP:LISTEN`, stop it, then restart the agent |
+| "Another debugger is already attached" | DevTools is open on that tab; close DevTools |
+| `screenshot` times out | The tab's window is minimized; restore it |
+
+## Current limitations
+
+- Snapshots don't go into iframes; open shadow DOM is included.
+- In a tab with the debugger attached, file choosers are intercepted so `upload_file` can fill them. If the agent `tab_select`s one of your tabs, clicking an upload button there shows no file picker until the tab is closed or Chrome detaches the debugger.
+- No GIF recording like Claude in Chrome.
+- While the agent is acting, Chrome shows the "cc-in-chrome bridge started debugging this browser" bar. `chrome.debugger` requires it, and Claude in Chrome has it too.
